@@ -39,16 +39,12 @@ struct KVCachePlan {
   std::optional<VmmKVLayout> vmm_layout;
 };
 
-// Plans one engine's cache against its workers' memory. Model capacity rules
-// stay in KVCacheEstimator; this runtime boundary supplies memory observations
-// and prepares the shared VMM resources before manager construction.
 class KVCapacityPlanner final {
  public:
   KVCapacityPlanner(
       const ModelArgs& model_args,
       const runtime::Options& options,
       torch::ScalarType dtype,
-      int64_t world_size,
       const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
       int64_t reserved_memory_bytes = 0);
 
