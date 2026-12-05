@@ -749,7 +749,7 @@ ModelOutput MluGraphExecutorImpl::run(const torch::Tensor& tokens,
           std::make_unique<GraphPersistentParam>(args_, device_, options_);
     }
     auto graph_input =
-        prepare_graph_input(params, plan->layout.padded_num_tokens);
+        ::prepare_graph_input(params, plan->layout.padded_num_tokens);
     auto graph = std::make_unique<MluGraph>(persistent_param_.get(), *plan);
     graph->update_input_buffer(
         model_, tokens, positions, graph_input.params(), true);
