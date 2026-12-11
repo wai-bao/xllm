@@ -100,9 +100,6 @@ REGISTER_MODEL_ARGS(deepseek_v2, [&] {
   LOAD_ARG_OR(q_lora_rank, "q_lora_rank", 0);
   LOAD_ARG_OR(kv_lora_rank, "kv_lora_rank", 512);
 
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return 256;  // args->qk_nope_head_dim() + args->qk_rope_head_dim();
-  });
   LOAD_ARG_OR_FUNC(
       rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
 
@@ -162,7 +159,6 @@ inline void load_model_args(const JsonReader& json,
   LOAD_ARG_OR(q_lora_rank, "q_lora_rank", 1536);
   LOAD_ARG_OR(kv_lora_rank, "kv_lora_rank", 512);
 
-  LOAD_ARG_OR(head_dim, "head_dim", 256);
   LOAD_ARG_OR_FUNC(
       rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
 
@@ -224,7 +220,6 @@ REGISTER_MODEL_ARGS(glm4, [&] {
   LOAD_ARG_OR(attention_bias, "attention_bias", true);
   LOAD_ARG_OR(attention_dropout, "attention_dropout", 0.0f);
   LOAD_ARG_OR(eos_token_id_vec, "eos_token_id", std::vector<int32_t>{151329});
-  LOAD_ARG_OR(head_dim, "head_dim", 128);
   LOAD_ARG_OR(hidden_act, "hidden_act", "silu");
   LOAD_ARG_OR(hidden_size, "hidden_size", 4096);
   LOAD_ARG_OR(initializer_range, "initializer_range", 0.02f);
@@ -251,7 +246,6 @@ REGISTER_MODEL_ARGS(glm4_moe, [&] {
   LOAD_ARG_OR(attention_dropout, "attention_dropout", 0.0f);
   LOAD_ARG_OR(decoder_sparse_step, "decoder_sparse_step", 1);
   LOAD_ARG_OR(eos_token_id_vec, "eos_token_id", std::vector<int32_t>{151329});
-  LOAD_ARG_OR(head_dim, "head_dim", 128);
   LOAD_ARG_OR(hidden_act, "hidden_act", "silu");
   LOAD_ARG_OR(hidden_size, "hidden_size", 2048);
   LOAD_ARG_OR(initializer_range, "initializer_range", 0.02f);
@@ -262,6 +256,7 @@ REGISTER_MODEL_ARGS(glm4_moe, [&] {
   LOAD_ARG_OR(norm_topk_prob, "norm_topk_prob", true);
   LOAD_ARG_OR(n_shared_experts, "n_shared_experts", 1);
   LOAD_ARG_OR(n_heads, "num_attention_heads", 96);
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [&] { return 128; });
   LOAD_ARG_OR(num_experts, "n_routed_experts", 160);
   LOAD_ARG_OR(n_group, "n_group", 1);
   LOAD_ARG_OR(topk_group, "topk_group", 1);
@@ -332,9 +327,6 @@ REGISTER_MODEL_ARGS(glm4_moe_lite, [&] {
   LOAD_ARG_OR(n_routed_experts, "n_routed_experts", 64);  // ep
   LOAD_ARG_OR(num_experts, "n_routed_experts", 64);
 
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return args->qk_nope_head_dim() + args->qk_rope_head_dim();
-  });
   LOAD_ARG_OR_FUNC(
       rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
 
@@ -350,7 +342,6 @@ REGISTER_MODEL_ARGS(glm4_moe_mtp, [&] {
   LOAD_ARG_OR(attention_dropout, "attention_dropout", 0.0f);
   LOAD_ARG_OR(decoder_sparse_step, "decoder_sparse_step", 1);
   LOAD_ARG_OR(eos_token_id_vec, "eos_token_id", std::vector<int32_t>{151329});
-  LOAD_ARG_OR(head_dim, "head_dim", 128);
   LOAD_ARG_OR(hidden_act, "hidden_act", "silu");
   LOAD_ARG_OR(hidden_size, "hidden_size", 2048);
   LOAD_ARG_OR(initializer_range, "initializer_range", 0.02f);
@@ -361,6 +352,7 @@ REGISTER_MODEL_ARGS(glm4_moe_mtp, [&] {
   LOAD_ARG_OR(norm_topk_prob, "norm_topk_prob", true);
   LOAD_ARG_OR(n_shared_experts, "n_shared_experts", 1);
   LOAD_ARG_OR(n_heads, "num_attention_heads", 96);
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [&] { return 128; });
   LOAD_ARG_OR(num_experts, "n_routed_experts", 160);
   LOAD_ARG_OR(n_group, "n_group", 1);
   LOAD_ARG_OR(topk_group, "topk_group", 1);
@@ -441,7 +433,6 @@ REGISTER_MODEL_ARGS(
       LOAD_ARG_OR(rope_theta, "rope_theta", args->rope_theta());
       LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
 
-      SET_ARG(head_dim, args->qk_nope_head_dim() + args->qk_rope_head_dim());
       LOAD_ARG_OR_FUNC(
           rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
 
@@ -524,7 +515,6 @@ REGISTER_MODEL_ARGS(
       LOAD_ARG_OR(rope_theta, "rope_theta", args->rope_theta());
       LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);
 
-      SET_ARG(head_dim, args->qk_nope_head_dim() + args->qk_rope_head_dim());
       LOAD_ARG_OR_FUNC(
           rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
 
@@ -577,9 +567,6 @@ REGISTER_MODEL_ARGS(kimi_k2, [&] {
   LOAD_ARG_OR(v_head_dim, "v_head_dim", 128);
   LOAD_ARG_OR(q_lora_rank, "q_lora_rank", 1536);
   LOAD_ARG_OR(kv_lora_rank, "kv_lora_rank", 512);
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return 256;  // args->qk_nope_head_dim() + args->qk_rope_head_dim();
-  });
   LOAD_ARG_OR_FUNC(
       rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
   SET_ARG(rope_scaling_rope_type, "deepseek_yarn");
@@ -666,9 +653,6 @@ REGISTER_MODEL_ARGS(llama, [&] {
     // LOAD_ARG_OR(rope_scaling, "rope_scaling", 1.0f);
   }
 
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
 });
 
 REGISTER_MODEL_ARGS(mistral, [&] {
@@ -699,11 +683,7 @@ REGISTER_MODEL_ARGS(mistral, [&] {
   LOAD_ARG_OR(rope_scaling_mscale, "rope_scaling_mscale", 1.0f);
   LOAD_ARG_OR(rope_scaling_mscale_all_dim, "rope_scaling_mscale_all_dim", 1.0f);
 
-  // head_dim needs to be calculated from hidden_size and n_heads, must use
-  // LOAD_ARG_OR_FUNC
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [] { return 0; });
 });
 
 REGISTER_MODEL_ARGS(qwen3_eagle3, [&] {
@@ -751,9 +731,7 @@ REGISTER_MODEL_ARGS(qwen3_eagle3, [&] {
   LOAD_ARG_OR(norm_output, "norm_output", false);
   LOAD_ARG_OR(fc_norm, "fc_norm", false);
 
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [] { return 0; });
 
   SET_ARG(stop_token_ids, std::unordered_set<int32_t>({args->eos_token_id()}));
 });
@@ -792,9 +770,8 @@ REGISTER_MODEL_ARGS(glm4v, [&] {
   LOAD_ARG_OR(
       max_position_embeddings, "text_config.max_position_embeddings", 131072);
   LOAD_ARG_OR(n_heads, "text_config.num_attention_heads", 96);
-  LOAD_ARG_OR_FUNC(head_dim, "text_config.head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
+  LOAD_ARG_OR_FUNC(
+      head_dim, /*json_name=*/"text_config.head_dim", [] { return 0; });
   LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_tok", 8);
   LOAD_ARG_OR(n_layers, "text_config.num_hidden_layers", 46);
   LOAD_ARG_OR(n_kv_heads, "text_config.num_key_value_heads", 8);
@@ -867,9 +844,6 @@ REGISTER_MODEL_ARGS(glm4v_moe, [&] {
   LOAD_ARG_OR(eos_token_id_vec,
               "text_config.eos_token_id",
               std::vector<int32_t>{151329});
-  LOAD_ARG_OR_FUNC(head_dim, "text_config.head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
   LOAD_ARG_OR(attention_bias, "text_config.attention_bias", true);
   LOAD_ARG_OR(attention_dropout, "text_config.attention_dropout", 0.0f);
   LOAD_ARG_OR(first_k_dense_replace, "text_config.first_k_dense_replace", 1);
@@ -885,6 +859,8 @@ REGISTER_MODEL_ARGS(glm4v_moe, [&] {
   LOAD_ARG_OR(n_shared_experts, "text_config.n_shared_experts", 1);
   LOAD_ARG_OR(norm_topk_prob, "text_config.norm_topk_prob", true);
   LOAD_ARG_OR(n_heads, "text_config.num_attention_heads", 96);
+  LOAD_ARG_OR_FUNC(
+      head_dim, /*json_name=*/"text_config.head_dim", [] { return 0; });
   LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_tok", 8);
   LOAD_ARG_OR(n_layers, "text_config.num_hidden_layers", 46);
   LOAD_ARG_OR(n_kv_heads, "text_config.num_key_value_heads", 8);
@@ -980,7 +956,6 @@ REGISTER_MODEL_ARGS(kimi_k25, [&] {
   LOAD_ARG_OR(kv_lora_rank, "text_config.kv_lora_rank", 512);
   LOAD_ARG_OR(scoring_func, "text_config.scoring_func", "sigmoid");
 
-  SET_ARG(head_dim, args->qk_nope_head_dim() + args->qk_rope_head_dim());
   LOAD_ARG_OR_FUNC(
       rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
 
@@ -1194,9 +1169,7 @@ REGISTER_MODEL_ARGS(minicpmv, [&] {
   LOAD_SLIDING_WINDOW(/*default_value=*/131072);
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 28);
   LOAD_ARG_OR(query_num, "query_num", 64);
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [] { return 0; });
   LOAD_ARG_OR(vocab_size, "vocab_size", 151666);
   LOAD_ARG_OR(n_kv_heads, "num_key_value_heads", 4);
   LOAD_ARG_OR(hidden_act, "hidden_act", "silu");
@@ -1230,7 +1203,7 @@ REGISTER_MODEL_ARGS(mistral3, [&] {
   LOAD_ARG_OR(n_heads, "num_attention_heads", 32);
   LOAD_ARG_OR(n_kv_heads, "num_key_value_heads", 8);
   LOAD_ARG_OR(max_position_embeddings, "max_position_embeddings", 131072);
-  LOAD_ARG_OR(head_dim, "head_dim", 128);
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [&] { return 128; });
   LOAD_ARG_OR(rms_norm_eps, "rms_norm_eps", 1e-5);
   LOAD_ARG_OR(rope_theta, "rope_theta", 1e9);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 1);
@@ -1280,9 +1253,6 @@ REGISTER_MODEL_ARGS(qwen3_vl_moe, [&] {
   LOAD_ARG_OR(decoder_sparse_step, "text_config.decoder_sparse_step", 1);
   LOAD_ARG_OR(dtype, "text_config.dtype", "bfloat16");
   LOAD_ARG_OR(eos_token_id, "text_config.eos_token_id", 151645);
-  LOAD_ARG_OR_FUNC(head_dim, "text_config.head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
   LOAD_ARG_OR(hidden_act, "text_config.hidden_act", "silu");
   LOAD_ARG_OR(hidden_size, "text_config.hidden_size", 2048);
   LOAD_ARG_OR(initializer_range, "text_config.initializer_range", 0.02);
@@ -1293,6 +1263,8 @@ REGISTER_MODEL_ARGS(qwen3_vl_moe, [&] {
   LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 1408);
   LOAD_ARG_OR(norm_topk_prob, "text_config.norm_topk_prob", true);
   LOAD_ARG_OR(n_heads, "text_config.num_attention_heads", 16);
+  LOAD_ARG_OR_FUNC(
+      head_dim, /*json_name=*/"text_config.head_dim", [] { return 0; });
   LOAD_ARG_OR(num_experts, "text_config.num_experts", 128);
   LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_tok", 8);
   LOAD_ARG_OR(n_layers, "text_config.num_hidden_layers", 24);

@@ -19,23 +19,6 @@ add_subdirectory(common)
 
 cc_library(
   NAME
-    attention_mask
-  HDRS
-    common/attention_mask.h
-  SRCS
-    common/attention_mask.cpp
-  DEPS
-    :state_dict
-    :block
-    :kv_cache
-    :prefix_cache
-    glog::glog
-    gflags::gflags
-    torch
-)
-
-cc_library(
-  NAME
     layers
   HDRS
     $<$<BOOL:${USE_NPU}>:deepseek_v4_decoder_layer.h>
@@ -67,6 +50,5 @@ cc_library(
     :parallel_state
     :state_dict
     :kv_cache
-    :attention_mask
     torch
 )

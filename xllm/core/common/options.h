@@ -155,8 +155,6 @@ class Options {
 
   PROPERTY(std::string, task_type);
 
-  PROPERTY(bool, enable_mla) = false;
-
   PROPERTY(std::string, npu_kernel_backend) = "AUTO";
 
   PROPERTY(bool, enable_chunked_prefill) = true;

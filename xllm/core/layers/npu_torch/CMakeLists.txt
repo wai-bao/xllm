@@ -6,7 +6,6 @@ cc_library(
   HDRS
     fused_moe.h
     attention.h
-    fused_infer_attention_graph.h
     dcp_attention.h
     qwen3_gated_delta_net_base.h
     qwen3_next_attention.h
@@ -24,7 +23,6 @@ cc_library(
   SRCS
     fused_moe.cpp
     attention.cpp
-    fused_infer_attention_graph.cpp
     dcp_attention.cpp
     qwen3_gated_delta_net_base.cpp
     qwen3_next_attention.cpp
