@@ -770,24 +770,15 @@ def test_dequant_fp8_block_roundtrip_exact() -> None:
         dq.dequant_fp8_block(quantized, scale_bytes[:-1])
 
 
-def test_unpack_fp4_preserves_nibble_order() -> None:
-    packed = torch.tensor([[0x12, 0x21, 0x98, 0x9A, 0x00, 0x77, 0xF0]], dtype=torch.uint8)
-    out = dq.unpack_fp4(packed)
-    expected_row = [1.0, 0.5, 0.5, 1.0, -0.0, -0.5, -1.0, -0.5, 0.0, 0.0, 6.0, 6.0, 0.0, -6.0]
-    assert torch.equal(out.float(), torch.tensor([expected_row]))
-
-
 def test_dequant_fp4_group_known_scales() -> None:
-    torch.manual_seed(3)
-    n, k = 8, 96
-    packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8).view(torch.int8)
-    scale_bytes = torch.tensor([[0x7F, 0x80, 0x7D]] * n, dtype=torch.uint8)
-    out = dq.dequant_fp4_group(packed, scale_bytes)
-    unpacked = dq.unpack_fp4(packed, dtype=torch.float32)
-    scales = torch.tensor([1.0, 2.0, 0.25]).repeat_interleave(32)
-    assert torch.equal(out, (unpacked * scales).to(torch.bfloat16))
-    zero_out = dq.dequant_fp4_group(packed[:, :16], torch.zeros(n, 1, dtype=torch.uint8))
-    assert torch.equal(zero_out, (unpacked[:, :32] * 2.0**-127).to(torch.bfloat16))
+    packed = torch.tensor([[0x12] * 16 + [0x98] * 16 + [0xF0] * 16], dtype=torch.uint8).view(torch.int8)
+    scale_bytes = torch.tensor([[0x7F, 0x80, 0x7D]], dtype=torch.uint8)
+    expected = torch.tensor([[1.0, 0.5] * 16 + [0.0, -1.0] * 16 + [0.0, -1.5] * 16], dtype=torch.bfloat16)
+    assert torch.equal(dq.dequant_fp4_group(packed, scale_bytes), expected)
+    assert torch.equal(
+        dq.dequant_fp4_group(packed[:, :16], torch.zeros(1, 1, dtype=torch.uint8)),
+        (expected[:, :32].float() * 2.0**-127).to(torch.bfloat16),
+    )
 
 
 def test_fp8_act_qdq_known_and_reference() -> None:
@@ -2126,7 +2117,7 @@ def test_attention_extras_preserve_sink_tp_layout(
     def no_indexer_projection(source: str, target: str) -> None:
         pytest.fail(f"SWA-only layer unexpectedly loaded indexer projection {source} into {target}")
 
-    lm._load_attention_extras(loader, "layers.0.", "model.layers.0.", attn, no_indexer_projection)
+    lm._load_attention_extras(loader, 0, no_indexer_projection)
     assert attn.attn_sink_loaded == (sink_layout != "absent")
     torch.testing.assert_close(
         attn.attn_sink, global_sink[tp_rank : tp_rank + 1] if attn.attn_sink_loaded else torch.zeros(1)

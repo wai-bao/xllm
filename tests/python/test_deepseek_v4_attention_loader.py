@@ -18,7 +18,7 @@ from unittest.mock import create_autospec
 import pytest
 import torch
 
-from xllm.python.model_loader import ModelWeightLoader
+from xllm.python.model_loader import W8A8WeightLoader
 from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM
 
 
@@ -72,7 +72,7 @@ def test_attention_loader_accepts_supported_prefixes_and_sink_alias(module_name:
         )
         tensors.update(_compressor_tensors(prefix + "indexer."))
 
-    class FakeLoader(ModelWeightLoader):
+    class FakeLoader(W8A8WeightLoader):
         def __init__(self) -> None:
             self.loaded: dict[str, torch.Tensor] = {}
 
@@ -89,7 +89,10 @@ def test_attention_loader_accepts_supported_prefixes_and_sink_alias(module_name:
             self.loaded[name] = tensor
 
     attention = SimpleNamespace(
-        attn_sink_loaded=False, indexer=SimpleNamespace() if with_indexer else None, cmp_wkv=None
+        attn_sink_loaded=False,
+        indexer=SimpleNamespace() if with_indexer else None,
+        compress_ratio=4,
+        process_weights_after_loading=lambda: None,
     )
     owner = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
     torch.nn.Module.__init__(owner)
@@ -97,15 +100,12 @@ def test_attention_loader_accepts_supported_prefixes_and_sink_alias(module_name:
     owner.model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attention)])
     loader = FakeLoader()
 
-    loaded_attention = DeepseekV4ForCausalLM._load_dsv4_attention(
-        owner,
+    owner._load_dsv4_attention(
         loader,
         checkpoint_prefix="layers.0.",
-        parameter_prefix="model.layers.0.",
         layer_id=0,
     )
 
-    assert loaded_attention is attention
     assert attention.attn_sink_loaded
     torch.testing.assert_close(
         loader.loaded["model.layers.0.self_attn.q_b_proj.weight"],
@@ -146,7 +146,7 @@ def test_attention_loader_accepts_supported_prefixes_and_sink_alias(module_name:
 
 def test_attention_loader_rejects_missing_attention_weights() -> None:
     owner = SimpleNamespace()
-    loader = create_autospec(ModelWeightLoader, instance=True)
+    loader = create_autospec(W8A8WeightLoader, instance=True)
     loader.has.return_value = False
 
     with pytest.raises(KeyError, match="DeepSeek-V4 layer 0 attention weights not found"):
@@ -154,6 +154,5 @@ def test_attention_loader_rejects_missing_attention_weights() -> None:
             owner,
             loader,
             checkpoint_prefix="layers.0.",
-            parameter_prefix="model.layers.0.",
             layer_id=0,
         )
