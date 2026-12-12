@@ -37,6 +37,22 @@ class MtpTopkState {
   // Share the caller's tensor storage, including final graph inputs.
   static MtpTopkStatePtr from_tensor(torch::Tensor topk_indices);
 
+  static MtpTopkStatePtr select_sampled_sequences(
+      const MtpTopkStatePtr& state,
+      const torch::Tensor& indices) {
+    if (!state || !indices.defined() || indices.numel() == 0 ||
+        state->num_rows() == indices.numel()) {
+      return state;
+    }
+    if (indices.device().is_cpu()) {
+      CHECK_GT(state->num_rows(), indices.max().item<int64_t>())
+          << "MTP selected top-k index exceeds top-k rows.";
+    }
+    return state->index_select_rows(
+        indices.to(torch::dtype(/*dtype=*/torch::kLong).device(state->device()))
+            .contiguous());
+  }
+
   // A layered payload is not interchangeable with a single index tensor.
   virtual std::optional<torch::Tensor> as_tensor() const = 0;
   virtual int64_t num_rows() const = 0;

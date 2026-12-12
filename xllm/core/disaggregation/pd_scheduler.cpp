@@ -29,7 +29,6 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/framework/config/disagg_pd_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/pd_topology_guard.h"
 #include "core/util/scope_guard.h"
@@ -480,39 +479,37 @@ void PDScheduler::prefill_send_first_generation() {
     return;
   }
 
-  prefill_threadpool_.schedule(
-      [this, requests = std::move(requests)]() mutable {
-        // send request first token to remote instance
-        // TODO: here we only support one sequence for now.
-        auto fail_request = [this](const std::shared_ptr<Request>& request,
-                                   Status status) {
-          release_failed_request(request);
-          output_dispatcher_->process_failed_request(request, status);
-          output_dispatcher_->wait_completion();
-          release_request_blocks(request, /*cache_prefix=*/true);
-        };
-        for (auto& request : requests) {
-          const Status status = pd_connector_->send_first_generation(
-              *request,
-              instance_info_,
-              options_.kv_cache_transfer_mode(),
-              has_linear_attention_layers(engine_->model_args()),
-              options_.num_speculative_tokens() > 0 &&
-                  SpeculativeConfig::is_eagle_family(
-                      options_.speculative_algorithm()));
-          if (!status.ok()) {
-            fail_request(request, status);
-            continue;
-          }
-          // Measure the handoff on the original ingress clock. Decode
-          // acknowledges only after restoring KV and accepting the first
-          // output; this includes the acknowledgement's return trip without
-          // comparing clocks on hosts.
-          request->record_server_first_token();
-          output_dispatcher_->wait_completion();
-          pd_connector_->retire(std::move(request), /*cache_prefix=*/true);
+  prefill_threadpool_.schedule([this,
+                                requests = std::move(requests)]() mutable {
+    const bool include_linear =
+        has_linear_attention_layers(engine_->model_args());
+    for (auto& request : requests) {
+      const Status status =
+          requires_eagle_draft_input_ &&
+                  !request->sequences().front()->eagle_draft_input().defined()
+              ? Status{StatusCode::UNKNOWN, "Missing Eagle draft input"}
+              : pd_connector_->send_first_generation(
+                    *request,
+                    instance_info_,
+                    options_.kv_cache_transfer_mode(),
+                    include_linear);
+      if (!status.ok()) {
+        // Decode may reuse the destination as soon as it accepts the release.
+        if (const auto& transfer =
+                request->sequences().front()->kv_state().pd_transfer()) {
+          transfer->wait_for_push();
         }
-      });
+        release_failed_request(request);
+        output_dispatcher_->process_failed_request(request, status);
+        output_dispatcher_->wait_completion();
+        release_request_blocks(request, /*cache_prefix=*/true);
+        continue;
+      }
+      request->record_server_first_token();
+      output_dispatcher_->wait_completion();
+      pd_connector_->retire(std::move(request), /*cache_prefix=*/true);
+    }
+  });
 }
 
 void PDScheduler::release_failed_request(
@@ -542,8 +539,8 @@ bool PDScheduler::decode_recv_first_generation(
     double time_to_first_token_latency_seconds,
     double upstream_elapsed_seconds,
     const std::string& kv_cache_transfer_mode,
-    std::vector<uint64_t> src_cluster_ids,
-    std::vector<std::string> src_addrs,
+    const std::vector<uint64_t>& src_cluster_ids,
+    const std::vector<std::string>& src_addrs,
     std::vector<KVTransferMapping> source_mappings,
     int32_t src_dp_size,
     int32_t src_dp_rank,
@@ -565,12 +562,16 @@ bool PDScheduler::decode_recv_first_generation(
                << req_id;
     return false;
   }
-  const auto& sequences = request->sequences();
-  if (sequences.empty() || !sequences.front()) {
-    LOG(ERROR) << "Request has no valid sequences, request_id: " << req_id;
-    return false;
+  Sequence* sequence = request->sequences().front().get();
+  if (requires_eagle_draft_input_) {
+    if (!eagle_draft_input.defined() ||
+        eagle_draft_input.draft_token_ids_.item<int32_t>() < 0) {
+      LOG(ERROR) << "Missing or invalid Eagle draft input, request_id: "
+                 << req_id;
+      return false;
+    }
+    sequence->set_eagle_draft_input(std::move(eagle_draft_input));
   }
-  Sequence* sequence = sequences.front().get();
   if (num_cached_tokens < 0 ||
       static_cast<size_t>(num_cached_tokens) > sequence->num_prompt_tokens()) {
     LOG(WARNING) << "Invalid num_cached_tokens from prefill, request_id: "
@@ -581,31 +582,19 @@ bool PDScheduler::decode_recv_first_generation(
   }
   request->record_num_prefix_cache_tokens(
       static_cast<size_t>(num_cached_tokens));
-  const bool requires_eagle_draft_input =
-      options_.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
-  if (requires_eagle_draft_input) {
-    if (sequence->get_embedding_block_id() < 0) {
-      LOG(ERROR) << "Invalid Eagle draft slot, request_id: " << req_id;
-      return false;
-    }
-    if (!eagle_draft_input.defined() ||
-        eagle_draft_input.draft_logits_.defined() !=
-            options_.enable_probabilistic_draft() ||
-        eagle_draft_input.draft_token_ids_.item<int32_t>() < 0) {
-      LOG(ERROR) << "Missing or invalid Eagle draft input, request_id: "
-                 << req_id;
-      return false;
-    }
+  sequence->set_mrope_position_delta(mrope_position_delta);
+  if (time_to_first_token_latency_seconds > 0 &&
+      sequence->time_to_first_token_latency_seconds() <= 0) {
+    sequence->set_time_to_first_token_latency_seconds(
+        time_to_first_token_latency_seconds);
   }
 
-  if (requires_eagle_draft_input) {
-    sequence->set_eagle_draft_input(std::move(eagle_draft_input));
+  const double cumulative_upstream_latency_seconds =
+      std::max(upstream_elapsed_seconds,
+               sequence->time_to_first_token_latency_seconds());
+  if (cumulative_upstream_latency_seconds > 0) {
+    request->set_upstream_latency_seconds(cumulative_upstream_latency_seconds);
   }
-  sequence->set_mrope_position_delta(mrope_position_delta);
-  restore_disaggregated_latency(request.get(),
-                                time_to_first_token_latency_seconds,
-                                upstream_elapsed_seconds);
   // Rebase the ITL clock to the moment Decode receives the first token. The
   // cumulative handoff latency is tracked by Request, while ITL only measures
   // the local interval after the first token is received.
@@ -614,7 +603,6 @@ bool PDScheduler::decode_recv_first_generation(
   const double prepare_seconds = receive_timer.elapsed_seconds();
 
   if (!pd_connector_->complete_receive(*request,
-                                       *sequence,
                                        kv_cache_transfer_mode,
                                        src_dp_size,
                                        src_dp_rank,
@@ -660,28 +648,6 @@ bool PDScheduler::decode_recv_first_generation(
           << ", enqueue_ms=" << enqueue_timer.elapsed_seconds() * 1000.0
           << ", total_ms=" << receive_timer.elapsed_seconds() * 1000.0;
   return true;
-}
-
-void PDScheduler::restore_disaggregated_latency(
-    Request* request,
-    double time_to_first_token_latency_seconds,
-    double upstream_elapsed_seconds) {
-  CHECK(request != nullptr);
-  CHECK(!request->sequences().empty());
-
-  Sequence* sequence = request->sequences()[0].get();
-  if (time_to_first_token_latency_seconds > 0 &&
-      sequence->time_to_first_token_latency_seconds() <= 0) {
-    sequence->set_time_to_first_token_latency_seconds(
-        time_to_first_token_latency_seconds);
-  }
-
-  const double cumulative_upstream_latency_seconds =
-      std::max(upstream_elapsed_seconds,
-               sequence->time_to_first_token_latency_seconds());
-  if (cumulative_upstream_latency_seconds > 0) {
-    request->set_upstream_latency_seconds(cumulative_upstream_latency_seconds);
-  }
 }
 
 PDConnector::Allocation PDScheduler::reserve_decode_destination(

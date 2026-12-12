@@ -18,12 +18,14 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "core/framework/speculative/embedding_cache.h"
+#include "core/framework/speculative/first_draft_cache.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/draft_model_spec_worker_impl.h"
 
@@ -87,8 +89,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
 
   ForwardInput prepare_draft_extend_inputs(
       const ForwardInput& base_input,
-      const std::vector<EmbeddingCache::DecodeState>& last_states,
-      bool advance_step = false);
+      const std::vector<EmbeddingCache::DecodeState>& last_states);
 
   torch::Tensor acquire_accepted_tokens_host_buffer(
       const torch::Tensor& accepted_tokens);
@@ -120,7 +121,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   bool supports_combined_first_draft_ = false;
   bool use_verified_draft_prefix_ = false;
   bool full_target_replay_ = false;
-  const int32_t pd_draft_position_offset_;
 
   CachedDeviceIndices logits_indices_;
 
@@ -153,23 +153,10 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   };
 
   void prepare_draft_from_pending_target(ForwardInput& draft_input,
-                                         const ModelParams& input_params,
-                                         int32_t draft_position_offset = 0);
+                                         const ModelParams& input_params);
   ForwardInput prepare_draft_prefix(
       const ForwardInput& input,
       const std::vector<EmbeddingCache::DecodeState>& bootstrap_states);
-
-  struct PendingDraftContext {
-    std::vector<int32_t> dp_global_token_nums;
-    std::vector<int32_t> raw_dp_global_token_nums;
-    ForwardOutput output;
-    ForwardInput prepared_input;
-  };
-
-  bool can_prelaunch_next_first_draft(const ForwardInput& input) const;
-  void submit_pending_first_draft(const ParallelInput& target_parallel,
-                                  const ForwardInput& draft_input);
-  bool reuse_prelaunched_first_draft(const ForwardInput& input);
 
   std::optional<ForwardOutput> run_validate(
       const ForwardInput& input,
@@ -179,26 +166,12 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void flush_pending_target_context();
 
   std::optional<PendingTargetContext> pending_target_context_;
-  std::optional<PendingDraftContext> pending_draft_context_;
 
-  struct EagleDraftBatch {
-    EagleDraftInput draft_input_;
-    MtpTopkStatePtr mtp_topk_state_;
-  };
+  void cache_first_draft(const ForwardInput& prepared_input,
+                         ForwardOutput output,
+                         std::span<const size_t> failed_sequence_indices = {});
 
-  struct CachedEagleDraftInput {
-    std::string request_id_;
-    size_t batch_index_;
-    std::shared_ptr<const EagleDraftBatch> batch_;
-  };
-
-  void cache_eagle_draft_input(const EmbeddingInput& embedding,
-                               EagleDraftInput draft_input,
-                               MtpTopkStatePtr mtp_topk_state);
-  ForwardOutput take_eagle_draft_output(const EmbeddingInput& embedding,
-                                        bool keep_logits);
-
-  std::unordered_map<int32_t, CachedEagleDraftInput> eagle_draft_inputs_;
+  FirstDraftCache first_draft_cache_;
   torch::Tensor embedding_placeholder_;
 };
 }  // namespace xllm

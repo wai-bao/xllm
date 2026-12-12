@@ -116,9 +116,7 @@ void EmbeddingCache::write_target_context(
       << "target embeddings must be [batch, width, hidden]";
   CHECK_EQ(accepted_tokens.size(0), static_cast<int64_t>(ids.size()))
       << "accepted token batch mismatch";
-  const bool has_request_ids = !request_ids.empty();
-  CHECK(!has_request_ids || request_ids.size() == ids.size())
-      << "accepted request id count mismatch";
+  CHECK_EQ(request_ids.size(), num_ids) << "accepted request id count mismatch";
   CHECK_EQ(target_hidden_states.size(/*dim=*/0),
            static_cast<int64_t>(ids.size()))
       << "accepted embedding batch mismatch";
@@ -158,9 +156,7 @@ void EmbeddingCache::write_target_context(
     const int32_t last_idx = accepted_len - 1;
     DecodeTail updated;
     auto& [request_id, state] = updated;
-    if (has_request_ids) {
-      request_id = request_ids[i];
-    }
+    request_id = request_ids[i];
     state.valid = true;
     state.all_draft_accepted = accepted_len == token_width;
     state.token_id = static_cast<int32_t>(request_token_ids[last_idx]);
@@ -197,15 +193,13 @@ std::vector<EmbeddingCache::DecodeState> EmbeddingCache::read_decode_states(
     const std::vector<std::string>& request_ids) const {
   CHECK(!ids.empty()) << "decode ids should not be empty";
   const size_t num_ids = ids.size();
-  const bool has_request_ids = !request_ids.empty();
-  CHECK(!has_request_ids || request_ids.size() == num_ids)
-      << "decode request id count mismatch";
+  CHECK_EQ(request_ids.size(), num_ids) << "decode request id count mismatch";
   std::vector<DecodeState> states;
   states.reserve(num_ids);
   for (size_t i = 0; i < num_ids; ++i) {
     const auto& [request_id, state] =
         decode_tails_[embedding_slot_index(ids[i])];
-    if (state.valid && (!has_request_ids || request_id == request_ids[i])) {
+    if (state.valid && request_id == request_ids[i]) {
       states.push_back(state);
     } else {
       states.emplace_back().token_id = 0;
@@ -219,16 +213,14 @@ std::vector<int32_t> EmbeddingCache::read_accepted_prefix_lengths(
     const std::vector<std::string>& request_ids) const {
   const size_t num_ids = ids.size();
   CHECK_GT(num_ids, 0) << "decode ids should not be empty";
-  const bool has_request_ids = !request_ids.empty();
-  CHECK(!has_request_ids || request_ids.size() == num_ids)
+  CHECK_EQ(request_ids.size(), num_ids)
       << "embedding_id / request_id count mismatch";
   std::vector<int32_t> accepted_prefix_lengths;
   accepted_prefix_lengths.reserve(num_ids);
   for (size_t i = 0; i < num_ids; ++i) {
     const auto& [request_id, state] =
         decode_tails_[embedding_slot_index(ids[i])];
-    const bool valid =
-        state.valid && (!has_request_ids || request_id == request_ids[i]);
+    const bool valid = state.valid && request_id == request_ids[i];
     accepted_prefix_lengths.push_back(valid ? state.position_offset + 1 : 1);
   }
   return accepted_prefix_lengths;

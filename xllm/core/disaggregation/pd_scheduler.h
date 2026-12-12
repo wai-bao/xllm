@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/disaggregation/pd_connector.h"
 #include "core/disaggregation/pd_service.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/speculative/eagle_draft_input.h"
 #include "disagg_pd.pb.h"
 #include "distributed_runtime/xservice_client.h"
@@ -106,14 +107,14 @@ class PDScheduler : public ContinuousScheduler<> {
       double time_to_first_token_latency_seconds,
       double upstream_elapsed_seconds,
       const std::string& kv_cache_transfer_mode,
-      std::vector<uint64_t> src_cluster_ids,
-      std::vector<std::string> src_addrs,
+      const std::vector<uint64_t>& src_cluster_ids,
+      const std::vector<std::string>& src_addrs,
       std::vector<KVTransferMapping> source_mappings,
       int32_t src_dp_size,
       int32_t src_dp_rank,
-      EagleDraftInput eagle_draft_input = {},
-      int32_t num_cached_tokens = 0,
-      int32_t mrope_position_delta = 0);
+      EagleDraftInput eagle_draft_input,
+      int32_t num_cached_tokens,
+      int32_t mrope_position_delta);
 
   // Only consumes a matching waiting reservation, never a running request.
   bool release_reservation(const std::string& req_id,
@@ -186,6 +187,9 @@ class PDScheduler : public ContinuousScheduler<> {
         pd_connector_(PDConnector::create(*scheduler_tasks_,
                                           kv_cache_manager_,
                                           std::move(kv_transfer_coordinator))),
+        requires_eagle_draft_input_(options.num_speculative_tokens() > 0 &&
+                                    SpeculativeConfig::is_eagle_family(
+                                        options.speculative_algorithm())),
         server_name_("PDServer") {}
 
   BatchGroup prepare_batch() override;
@@ -205,10 +209,6 @@ class PDScheduler : public ContinuousScheduler<> {
 
   void profile_tpot();
 
-  void restore_disaggregated_latency(Request* request,
-                                     double time_to_first_token_latency_seconds,
-                                     double upstream_elapsed_seconds);
-
   void start_rpc_server(PDServiceOptions response_options);
 
   // Initialize RPC server and xservice client
@@ -221,6 +221,7 @@ class PDScheduler : public ContinuousScheduler<> {
   void register_instance_info();
 
   std::unique_ptr<PDConnector> pd_connector_;
+  const bool requires_eagle_draft_input_;
 
   // rpc server for prefill/decode instance
   std::unique_ptr<std::thread> rpc_server_thread_;

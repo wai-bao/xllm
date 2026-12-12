@@ -9,12 +9,14 @@ cc_library(
     rejection_sampler.h
     mtp_json_object_state.h
     embedding_cache.h
+    first_draft_cache.h
     metrics.h
   SRCS
     draft_config.cpp
     draft_vocab_mapping.cpp
     rejection_sampler.cpp
     embedding_cache.cpp
+    first_draft_cache.cpp
     metrics.cpp
   DEPS
     Threads::Threads

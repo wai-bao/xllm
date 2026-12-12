@@ -69,7 +69,7 @@ class SamplingSelection final {
   PROPERTY(torch::Tensor, do_sample);
 
   // How this batch's sequences are sampled (see SamplingMode).
-  PROPERTY(SamplingMode, sampling_mode) = SamplingMode::GREEDY;
+  PROPERTY(SamplingMode, sampling_mode) {};
 };
 
 class SamplingDistribution final {
@@ -141,10 +141,10 @@ class SamplingRandom final {
 class SamplingOutput final {
  public:
   // whether to output logprobs for each generated token.
-  PROPERTY(bool, logprobs) = false;
+  PROPERTY(bool, logprobs) {};
 
   // whether to get the embeddings of the tokens. used by embeddings model.
-  PROPERTY(bool, is_embeddings) = false;
+  PROPERTY(bool, is_embeddings) {};
 
   // max number of top logprobs in the batch.
   // only used when logprobs is true.

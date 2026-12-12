@@ -20,6 +20,7 @@ limitations under the License.
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -123,8 +124,7 @@ TEST_F(SharedMemoryOutputTest, PreservesEagleDraftInputAlongsideTargetToken) {
       torch::tensor(/*values=*/{10, 20}, /*options=*/torch::kInt64);
   sample.eagle_draft_input_ = {
       torch::tensor(/*values=*/{11, 21}, /*options=*/torch::kInt32),
-      torch::tensor(/*values=*/{{1.0f}, {2.0f}}),
-      torch::tensor(/*values=*/{{0.5f, 0.25f}, {0.25f, 0.5f}})};
+      torch::tensor(/*values=*/{{1.0f}, {2.0f}})};
 
   ASSERT_TRUE(writer_->llm_output_write(source, {}));
   RawForwardOutput result;
@@ -142,9 +142,6 @@ TEST_F(SharedMemoryOutputTest, PreservesEagleDraftInputAlongsideTargetToken) {
     EXPECT_TRUE(torch::equal(
         draft_input.draft_hidden_states_.squeeze(/*dim=*/0),
         sample.eagle_draft_input_.draft_hidden_states_[sequence_index]));
-    EXPECT_TRUE(
-        torch::equal(draft_input.draft_logits_.squeeze(/*dim=*/0),
-                     sample.eagle_draft_input_.draft_logits_[sequence_index]));
   }
 }
 
@@ -219,7 +216,11 @@ TEST_F(SharedMemoryOutputTest,
 
     source.json_object_errors = {{"request#0", "invalid prior token"}};
     source.prepared_token = 45;
-    ASSERT_TRUE((writer_.get()->*write)(source, {{0, 3}, {2, 3}}));
+    ASSERT_TRUE(
+        std::invoke(write,
+                    *writer_,
+                    source,
+                    std::vector<SpeculativeTokenStats>{{0, 3}, {2, 3}}));
 
     source.sample_output.next_tokens.fill_(-1);
     source.sample_output.top_tokens.zero_();
@@ -231,7 +232,7 @@ TEST_F(SharedMemoryOutputTest,
     source.json_object_errors.clear();
 
     RawForwardOutput output;
-    ASSERT_TRUE((reader_.get()->*read)(output));
+    ASSERT_TRUE(std::invoke(read, *reader_, output));
     ASSERT_EQ(output.outputs.size(), 2);
     ASSERT_EQ(output.outputs[0].tokens.size(), 1);
     EXPECT_EQ(output.outputs[0].tokens[0].id, 10);
@@ -276,13 +277,14 @@ TEST_F(SharedMemoryOutputTest, EplbPayloadSurvivesGlobalConfigurationChanges) {
         source.expert_load_data =
             torch::tensor({{0, 2}, {3, 0}}, torch::kInt64);
         source.prepared_token = 0;
-        ASSERT_TRUE((writer_.get()->*write)(source, {}));
+        ASSERT_TRUE(std::invoke(
+            write, *writer_, source, std::vector<SpeculativeTokenStats>{}));
         source.expert_load_data.zero_();
         source.prepared_token = -1;
         EPLBConfig::get_instance().enable_eplb(!global_enabled);
 
         RawForwardOutput output;
-        ASSERT_TRUE((reader_.get()->*read)(output));
+        ASSERT_TRUE(std::invoke(read, *reader_, output));
         EXPECT_EQ(output.outputs.size(), has_sampled_tokens ? 1 : 0);
         EXPECT_EQ(output.expert_load_data, (std::vector<int64_t>{0, 2, 3, 0}));
         EXPECT_EQ(output.prepared_token, 0);
@@ -303,11 +305,12 @@ TEST_F(SharedMemoryOutputTest, EplbTokensAndDefaultsDoNotRequireExpertLoads) {
           source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
         }
         source.prepared_token = prepared_token;
-        ASSERT_TRUE((writer_.get()->*write)(source, {}));
+        ASSERT_TRUE(std::invoke(
+            write, *writer_, source, std::vector<SpeculativeTokenStats>{}));
         RawForwardOutput output;
         output.prepared_token = 81;
         output.expert_load_data = {9};
-        ASSERT_TRUE((reader_.get()->*read)(output));
+        ASSERT_TRUE(std::invoke(read, *reader_, output));
         EXPECT_EQ(output.outputs.size(), has_sampled_tokens ? 1 : 0);
         EXPECT_TRUE(output.expert_load_data.empty());
         EXPECT_EQ(output.prepared_token, prepared_token);
@@ -328,7 +331,8 @@ TEST_F(SharedMemoryOutputTest,
     ForwardOutput overflow;
     overflow.sample_output.embeddings =
         torch::ones({1, static_cast<int64_t>(kSegmentBytes)}, torch::kFloat32);
-    EXPECT_FALSE((writer_.get()->*write)(overflow, {}));
+    EXPECT_FALSE(std::invoke(
+        write, *writer_, overflow, std::vector<SpeculativeTokenStats>{}));
     EXPECT_EQ(
         std::memcmp(writer_->base_address(), published.data(), kSegmentBytes),
         0);
@@ -340,7 +344,8 @@ TEST_F(SharedMemoryOutputTest,
         torch::zeros({1, static_cast<int64_t>(kSegmentBytes)}, torch::kInt64);
     overflow.sample_output.top_logprobs =
         torch::zeros({1, static_cast<int64_t>(kSegmentBytes)}, torch::kFloat32);
-    EXPECT_FALSE((writer_.get()->*write)(overflow, {}));
+    EXPECT_FALSE(std::invoke(
+        write, *writer_, overflow, std::vector<SpeculativeTokenStats>{}));
     EXPECT_EQ(
         std::memcmp(writer_->base_address(), published.data(), kSegmentBytes),
         0);
@@ -348,7 +353,8 @@ TEST_F(SharedMemoryOutputTest,
     overflow = ForwardOutput();
     overflow.expert_load_data =
         torch::ones({static_cast<int64_t>(kSegmentBytes)}, torch::kInt64);
-    EXPECT_FALSE((writer_.get()->*write)(overflow, {}));
+    EXPECT_FALSE(std::invoke(
+        write, *writer_, overflow, std::vector<SpeculativeTokenStats>{}));
     EXPECT_EQ(
         std::memcmp(writer_->base_address(), published.data(), kSegmentBytes),
         0);
@@ -367,7 +373,8 @@ TEST_F(SharedMemoryOutputTest,
     ForwardOutput source;
     source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
     source.prepared_token = 45;
-    ASSERT_TRUE((writer_.get()->*write)(source, {{2, 3}}));
+    ASSERT_TRUE(std::invoke(
+        write, *writer_, source, std::vector<SpeculativeTokenStats>{{2, 3}}));
     uint64_t metadata_count = 1;
     std::memcpy(&metadata_count,
                 static_cast<const char*>(writer_->base_address()) +
@@ -375,7 +382,7 @@ TEST_F(SharedMemoryOutputTest,
                 sizeof(metadata_count));
     EXPECT_EQ(metadata_count, 0);
     replace_empty_token_metadata(make_metadata_frame());
-    ASSERT_TRUE((reader_.get()->*read)(output));
+    ASSERT_TRUE(std::invoke(read, *reader_, output));
     ASSERT_EQ(output.outputs.size(), 1);
     EXPECT_EQ(output.outputs[0].tokens[0].id, 7);
     ASSERT_EQ(output.outputs[0].mm_embeddings_metadata.size(), 1);
@@ -388,9 +395,12 @@ TEST_F(SharedMemoryOutputTest,
     EXPECT_EQ(output.outputs[0].speculative_token_stats.proposed_tokens, 3);
     EXPECT_EQ(output.prepared_token, 45);
 
-    ASSERT_TRUE((writer_.get()->*write)(ForwardOutput(), {}));
+    ASSERT_TRUE(std::invoke(write,
+                            *writer_,
+                            ForwardOutput(),
+                            std::vector<SpeculativeTokenStats>{}));
     RawForwardOutput empty;
-    ASSERT_TRUE((reader_.get()->*read)(empty));
+    ASSERT_TRUE(std::invoke(read, *reader_, empty));
     EXPECT_TRUE(empty.outputs.empty());
     EXPECT_TRUE(
         torch::equal(output.outputs[0].mm_embeddings_metadata.at("token_tags"),
@@ -411,7 +421,8 @@ TEST_F(SharedMemoryOutputTest,
     for (size_t offset : malformed_offsets) {
       ForwardOutput source;
       source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-      ASSERT_TRUE((writer_.get()->*write)(source, {}));
+      ASSERT_TRUE(std::invoke(
+          write, *writer_, source, std::vector<SpeculativeTokenStats>{}));
       std::string metadata_frame = make_metadata_frame();
       const uint64_t invalid_size = std::numeric_limits<uint64_t>::max();
       std::memcpy(
@@ -419,7 +430,7 @@ TEST_F(SharedMemoryOutputTest,
       replace_empty_token_metadata(metadata_frame);
       RawForwardOutput output;
       output.prepared_token = 81;
-      EXPECT_FALSE((reader_.get()->*read)(output));
+      EXPECT_FALSE(std::invoke(read, *reader_, output));
       EXPECT_TRUE(output.outputs.empty());
       EXPECT_EQ(output.prepared_token, 81);
     }
@@ -439,13 +450,15 @@ TEST_F(SharedMemoryOutputTest, MetadataFramingIsIncludedInTokenCapacityChecks) {
     const auto write = methods.first;
     ForwardOutput valid;
     valid.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
-    ASSERT_TRUE((writer_.get()->*write)(valid, {}));
+    ASSERT_TRUE(std::invoke(
+        write, *writer_, valid, std::vector<SpeculativeTokenStats>{}));
     const std::string published(
         static_cast<const char*>(writer_->base_address()), kSegmentBytes);
     ForwardOutput overflow;
     overflow.sample_output.embeddings =
         torch::ones({1, embedding_width}, torch::kFloat32);
-    EXPECT_FALSE((writer_.get()->*write)(overflow, {}));
+    EXPECT_FALSE(std::invoke(
+        write, *writer_, overflow, std::vector<SpeculativeTokenStats>{}));
     EXPECT_EQ(
         std::memcmp(writer_->base_address(), published.data(), kSegmentBytes),
         0);
@@ -460,7 +473,8 @@ TEST_F(SharedMemoryOutputTest, TokenDomainsRejectAudioWithoutPublishing) {
                               kSegmentBytes);
   source.dit_forward_output.audio_tensors = {torch::ones({2})};
   for (const auto& methods : kTokenOutputMethods) {
-    EXPECT_FALSE((writer_.get()->*methods.first)(source, {}));
+    EXPECT_FALSE(std::invoke(
+        methods.first, *writer_, source, std::vector<SpeculativeTokenStats>{}));
     EXPECT_EQ(
         std::memcmp(writer_->base_address(), published.data(), kSegmentBytes),
         0);

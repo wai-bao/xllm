@@ -49,19 +49,6 @@ std::unique_ptr<PDConnector> PDConnector::create(
       scheduler_tasks, cache, std::move(transport));
 }
 
-bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response) {
-  return std::all_of(
-      response.groups().begin(),
-      response.groups().end(),
-      [](const proto::KVTransferGroup& group) {
-        const std::optional<BlockType> block_type =
-            block_type_from_cache_group_id(group.group_id());
-        return block_type.has_value() &&
-               (block_type.value() == BlockType::KV ||
-                !is_kv_split_cache_block_type(block_type.value()));
-      });
-}
-
 namespace {
 
 void send_reservation_release(const std::string& req_id,
@@ -114,11 +101,18 @@ void install_push_destination(Request& request,
                               const InstanceInfo& remote_info,
                               const proto::DisaggResponse& resp,
                               int32_t kv_split_size) {
+  const bool rank_local_mapping =
+      kv_split_size > 1 &&
+      std::ranges::all_of(
+          resp.groups(), [](const proto::KVTransferGroup& group) {
+            const auto type = block_type_from_cache_group_id(group.group_id());
+            return type && (*type == BlockType::KV ||
+                            !is_kv_split_cache_block_type(*type));
+          });
   for (auto& sequence : request.sequences()) {
     TransferKVInfo info;
     info.request_id = request.request_id();
-    info.rank_local_mapping =
-        kv_split_size > 1 && has_rank_preserving_kv_groups(resp);
+    info.rank_local_mapping = rank_local_mapping;
     info.mappings.reserve(resp.groups_size());
     for (const proto::KVTransferGroup& proto_group : resp.groups()) {
       KVTransferMapping mapping;
@@ -261,27 +255,29 @@ Status DisaggPDConnector::send_first_generation(
     Request& request,
     const InstanceInfo& prefill,
     const std::string& transfer_mode,
-    bool include_linear,
-    bool requires_eagle_draft_input) {
+    bool include_linear) {
   auto& sequence = *request.sequences().front();
-  const auto source_operation = sequence.kv_state().pd_transfer();
-  const auto source_lease =
-      transfer_mode == "PULL" ? sequence.kv_state().retain_blocks() : nullptr;
-  if (source_operation) {
-    source_operation->wait_for_push();
+  const auto& first_token = sequence.first_token();
+  if (!first_token) {
+    return {StatusCode::UNKNOWN, "Missing first token for decode handoff"};
   }
   if (request.cancelled()) {
     return {StatusCode::CANCELLED, "Request cancelled before decode handoff"};
   }
   Timer first_generation_timer;
-  // TODO: support batch request later
   proto::DisaggGenerationsRequests gens;
   brpc::Controller cntl;
   auto gen = gens.mutable_multi_gens()->Add();
+  const auto draft_input = sequence.take_eagle_draft_input();
+  if (draft_input.defined() &&
+      !encode_eagle_draft_input(draft_input,
+                                gen->mutable_eagle_draft_input(),
+                                &cntl.request_attachment())) {
+    return {StatusCode::UNKNOWN, "Failed to serialize Eagle draft input"};
+  }
   gen->set_req_id(request.request_id());
   gen->set_reservation_id(request.state().pd_reservation_id);
-  gen->set_mrope_position_delta(
-      request.sequences().front()->get_mrope_position_delta());
+  gen->set_mrope_position_delta(sequence.get_mrope_position_delta());
   gen->set_x_request_id(request.x_request_id());
   gen->set_x_request_time(request.x_request_time());
   const size_t num_cached_tokens = request.num_prefix_cache_tokens();
@@ -295,61 +291,45 @@ Status DisaggPDConnector::send_first_generation(
   } else {
     gen->set_num_cached_tokens(static_cast<int32_t>(num_cached_tokens));
   }
-  if (request.sequences()[0]->first_token().has_value()) {
-    auto token = gen->mutable_tokens()->Add();
-    token->set_token_id(request.sequences()[0]->first_token().value().token_id);
-    token->set_time_to_first_token_latency_seconds(
-        request.sequences()[0]->time_to_first_token_latency_seconds());
-    if (request.sequences()[0]
-            ->first_token()
-            .value()
-            .token_logprob.has_value()) {
-      token->set_logprob(
-          request.sequences()[0]->first_token().value().token_logprob.value());
-      token->set_has_logprob(true);
-    } else {
-      token->set_has_logprob(false);
-    }
-    ADD_VECTOR_TO_PROTO(
-        token->mutable_top_tokens(),
-        request.sequences()[0]->first_token().value().token_top_tokens);
-    ADD_VECTOR_TO_PROTO(
-        token->mutable_top_logprobs(),
-        request.sequences()[0]->first_token().value().token_top_logprobs);
+  auto* token = gen->mutable_tokens()->Add();
+  token->set_token_id(first_token->token_id);
+  token->set_time_to_first_token_latency_seconds(
+      sequence.time_to_first_token_latency_seconds());
+  if (first_token->token_logprob) {
+    token->set_logprob(*first_token->token_logprob);
+    token->set_has_logprob(/*value=*/true);
   }
+  ADD_VECTOR_TO_PROTO(token->mutable_top_tokens(),
+                      first_token->token_top_tokens);
+  ADD_VECTOR_TO_PROTO(token->mutable_top_logprobs(),
+                      first_token->token_top_logprobs);
   gen->set_kv_cache_transfer_mode(transfer_mode);
-  // PUSH is completed before FirstGeneration. Only native PULL needs
-  // source cache metadata in this request.
+  std::shared_ptr<KVCacheBlockLease> source_lease;
   if (transfer_mode == "PULL") {
-    advertise_pull_source(
-        *request.sequences().front(), prefill, include_linear, *gen);
+    source_lease = sequence.kv_state().retain_blocks();
+    advertise_pull_source(sequence, prefill, include_linear, *gen);
   }
-  if (requires_eagle_draft_input) {
-    const auto& eagle_draft_input = sequence.eagle_draft_input();
-    if (!eagle_draft_input.has_sequences(/*num_sequences=*/1)) {
-      return {StatusCode::UNKNOWN, "Missing or invalid Eagle draft input"};
-    }
-    if (!encode_eagle_draft_input(eagle_draft_input,
-                                  gen->mutable_eagle_draft_input(),
-                                  &cntl.request_attachment())) {
-      return {StatusCode::UNKNOWN, "Failed to serialize Eagle draft input"};
-    }
-    sequence.set_eagle_draft_input({});
-  }
-  const double prepare_seconds = first_generation_timer.elapsed_seconds();
   auto* stub = channel_for(request.state().decode_rpc_address);
   if (stub == nullptr) {
     return {StatusCode::UNAVAILABLE,
             "Failed to create first generation channel"};
   }
+  const double prepare_ms = first_generation_timer.elapsed_milliseconds();
+  const auto source_operation = sequence.kv_state().pd_transfer();
+  if (source_operation) {
+    source_operation->wait_for_push();
+  }
+  if (request.cancelled()) {
+    return {StatusCode::CANCELLED, "Request cancelled before decode handoff"};
+  }
   Timer rpc_timer;
   gen->set_upstream_elapsed_seconds(request.end_to_end_latency_seconds());
   proto::Status response;
   stub->FirstGeneration(&cntl, &gens, &response, nullptr);
+  const double rpc_ms = rpc_timer.elapsed_milliseconds();
   VLOG(1) << "Prefill first-generation request_id=" << request.request_id()
-          << ", prepare_ms=" << prepare_seconds * 1000.0
-          << ", rpc_ms=" << rpc_timer.elapsed_milliseconds()
-          << ", total_ms=" << first_generation_timer.elapsed_milliseconds();
+          << ", prepare_ms=" << prepare_ms << ", rpc_ms=" << rpc_ms
+          << ", total_ms=" << prepare_ms + rpc_ms;
   if (cntl.Failed() || !response.ok()) {
     LOG(ERROR) << "FirstGeneration failed for " << request.request_id() << ": "
                << cntl.ErrorText() << ", accepted=" << response.ok();
@@ -433,14 +413,6 @@ void DisaggPDConnector::advertise_pull_source(
   generation.set_dp_rank(sequence.dp_rank());
 }
 
-bool DisaggPDConnector::reserve(const std::shared_ptr<Request>& request,
-                                const std::string& peer) {
-  std::lock_guard lock(reservations_mutex_);
-  const auto& id = request->request_id();
-  return !cancelled_.contains(id, request->state().pd_reservation_id) &&
-         waiting_.try_emplace(id, request, peer).second;
-}
-
 std::shared_ptr<Request> DisaggPDConnector::take_locked(
     const std::string& id,
     const std::string& reservation) {
@@ -514,12 +486,11 @@ PDConnector::Allocation DisaggPDConnector::reserve_destination(
 bool DisaggPDConnector::register_destination(
     std::unique_ptr<PDConnector::Reservation> dest,
     const std::string& peer) {
-  auto& reserved = static_cast<DecodeReservation&>(*dest);
-  if (!reserve(reserved.request, peer)) {
-    return false;
-  }
-  reserved.request.reset();
-  return true;
+  auto& request = static_cast<DecodeReservation&>(*dest).request;
+  const auto& id = request->request_id();
+  std::lock_guard lock(reservations_mutex_);
+  return !cancelled_.contains(id, request->state().pd_reservation_id) &&
+         waiting_.try_emplace(id, std::move(request), peer).second;
 }
 
 class DisaggPDConnector::PushPlan final : public TransferPlan {
@@ -624,13 +595,16 @@ void DisaggPDConnector::bind_batch(BatchGroup& batches,
 
 bool DisaggPDConnector::complete_receive(
     Request& request,
-    Sequence& sequence,
     const std::string& transfer_mode,
     int32_t src_dp_size,
     int32_t src_dp_rank,
     const std::vector<uint64_t>& src_cluster_ids,
     const std::vector<std::string>& src_addrs,
     std::vector<KVTransferMapping> mappings) {
+  if (request.cancelled()) {
+    return false;
+  }
+  auto& sequence = *request.sequences().front();
   const auto receive = sequence.kv_state().pd_transfer();
   if (transfer_mode == "PULL") {
     Timer pull_timer;

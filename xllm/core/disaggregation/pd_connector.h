@@ -61,10 +61,8 @@ class PDConnector {
   virtual Status send_first_generation(Request& request,
                                        const InstanceInfo& prefill,
                                        const std::string& transfer_mode,
-                                       bool include_linear,
-                                       bool requires_eagle_draft_input) = 0;
+                                       bool include_linear) = 0;
   virtual bool complete_receive(Request& request,
-                                Sequence& sequence,
                                 const std::string& transfer_mode,
                                 int32_t src_dp_size,
                                 int32_t src_dp_rank,

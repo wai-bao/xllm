@@ -36,11 +36,8 @@ namespace xllm {
 class Batch;
 class KVCacheManager;
 class KVTransferCoordinator;
-class PDCacheTransfer;
 class Request;
 class Sequence;
-
-bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response);
 
 class DisaggPDConnector final : public PDConnector, private KVConnector {
  public:
@@ -62,10 +59,8 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
   Status send_first_generation(Request& request,
                                const InstanceInfo& prefill,
                                const std::string& transfer_mode,
-                               bool include_linear,
-                               bool requires_eagle_draft_input) override;
+                               bool include_linear) override;
   bool complete_receive(Request& request,
-                        Sequence& sequence,
                         const std::string& transfer_mode,
                         int32_t src_dp_size,
                         int32_t src_dp_rank,
@@ -84,8 +79,6 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
   void finish_transfers() override { wait_for_transfers(); }
 
  private:
-  friend class PDSchedulerTestPeer;
-
   struct PushOption final : TransferOption {
     PushOption(uint32_t rank, Batch& batch, uint32_t split)
         : dp_rank(rank), batch(batch), kv_split_size(split) {}
@@ -99,8 +92,6 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
       const InstanceInfo& prefill,
       bool include_linear,
       proto::DisaggGenerationsRequest& generation);
-  bool reserve(const std::shared_ptr<Request>& request,
-               const std::string& peer);
   class DecodeReservation;
   class PushPlan;
   struct Waiting {
