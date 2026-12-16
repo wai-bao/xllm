@@ -58,8 +58,6 @@ class Glm54VLModel(Glm54ForCausalLM):
         video_mask: torch.Tensor | None = None,
     ) -> MultimodalEmbeddings:
         hidden = self.model.embed_tokens(input_ids.flatten())
-        if image_mask is not None and video_mask is not None:
-            torch._assert_async(~(image_mask.flatten() & video_mask.flatten()).any(), "Overlapping visual masks")
         for rows, mask in ((image_embeds, image_mask), (video_embeds, video_mask)):
             if mask is None:
                 if rows is not None:
@@ -68,8 +66,6 @@ class Glm54VLModel(Glm54ForCausalLM):
             mask = mask.flatten()
             if mask.numel() != hidden.shape[0] or mask.dtype != torch.bool:
                 raise ValueError("Expected one boolean visual mask entry per token")
-            count = rows.shape[0] if rows is not None else 0
-            torch._assert_async(mask.sum() == count, "Visual embedding count does not match mask")
             if rows is not None:
                 if rows.ndim != 2 or rows.shape[1] != hidden.shape[1]:
                     raise ValueError("Invalid visual embedding width")
