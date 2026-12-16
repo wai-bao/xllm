@@ -477,7 +477,7 @@ def test_mla_request_attention_checks_kernel_capability(separate_rope: bool) -> 
     cache = torch.zeros(4, 8, 1, 8)
     rope_cache = torch.zeros(4, 8, 1, 4)
     block_table = torch.tensor([[1], [2]], dtype=torch.int32)
-    layer = Attention(num_heads=2, num_kv_heads=1, head_dim=8, scale=0.125, sliding_window=0, layer_id=0)
+    layer = Attention(num_heads=2, num_kv_heads=1, head_dim=8, scale=0.125, sliding_window=0, layer_id=0, causal=False)
     with patch.object(backend, "_fia_with_rope", return_value=(query, None)) as kernel:
         if not separate_rope:
             backend._fia_with_rope = None

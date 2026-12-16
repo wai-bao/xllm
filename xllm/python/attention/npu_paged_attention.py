@@ -1086,7 +1086,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                             block_size=0,
                         )
                         return output.reshape(query.shape[0], layer.num_heads, -1)
-                    if not layer.causal:
+                    if not layer.causal or getattr(layer, "sliding_window", 0) > 0:
                         return self._mla_block_fia_v2(
                             q_latent, q_pe, nope_cache, rope_cache, self._block_table_i32, layer
                         )
@@ -1578,7 +1578,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         block_table: torch.Tensor,
         layer: Attention,
     ) -> torch.Tensor:
-        """Non-causal compressed MLA with a captured live-device prefix mask.
+        """Block compressed MLA with a captured live-device prefix mask.
 
         FIA's sequence lengths are Host lists captured by value. Keep their
         capacity constant and recompute the mask from Slot KV lengths inside
@@ -1594,24 +1594,29 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         if widths[0] <= 0 or any(width != widths[0] for width in widths):
             raise ValueError("MLA block attention requires fixed-width queries")
         capacity = block_table.shape[1] * nope_cache.shape[1]
+        q_latent, q_pe = _pad_dense_mla_queries(
+            q_latent, q_pe, layer_id=layer.layer_id, eager_buffers=self._mla_eager_query_buffers
+        )
         output, _ = self._fia_with_rope(
             q_latent,
             nope_cache.flatten(2),
             nope_cache.flatten(2),
             query_rope=q_pe,
             key_rope=rope_cache.flatten(2),
-            atten_mask=self._fia_visibility.live(q_latent, lengths, capacity),
+            atten_mask=self._fia_visibility.live(
+                q_latent, lengths, capacity, causal=layer.causal, sliding_window=getattr(layer, "sliding_window", 0)
+            ),
             actual_seq_lengths=query_ends,
             actual_seq_lengths_kv=[capacity] * len(query_ends),
             block_table=block_table,
-            num_heads=layer.num_heads,
+            num_heads=q_latent.shape[1],
             num_key_value_heads=1,
             scale=layer.scale,
             input_layout="TND",
             block_size=nope_cache.shape[1],
             softmax_lse_flag=False,
         )
-        return output
+        return output if output.shape[1] == layer.num_heads else output[:, : layer.num_heads]
 
     def _mla_dense_fia_v2(
         self,
