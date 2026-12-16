@@ -37,6 +37,12 @@ std::optional<std::string> validate_context_parallel_config(
   const int32_t dp_size = options.dp_size();
   const int32_t kv_split = options.kv_split_size_effective();
 
+  if (model_type == "glm_loop" && options.enable_disagg_pd() &&
+      (dp_size > 1 || engine_type == EngineType::VLM ||
+       engine_type == EngineType::VLMSSM)) {
+    return "GLM-5.4 does not support disaggregated PD with DP or vision";
+  }
+
   if (cp_size == 1) {
     if (!Platform::is_npu() || kv_split == 1) {
       return std::nullopt;

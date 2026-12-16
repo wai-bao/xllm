@@ -282,6 +282,13 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       ModelConfig::get_instance().enable_engram_host_offload();
   constructor_config["enable_dsa_multi_stream"] =
       context.enable_dsa_multi_stream();
+  if (model_type == "glm_loop" || model_type == "glm_loop_mtp") {
+    constructor_config["enable_graph"] =
+        ExecutionConfig::get_instance().enable_graph();
+    constructor_config["is_multimodal"] = module_name == "glm_loop_vl";
+    constructor_config["num_speculative_tokens"] =
+        context.num_speculative_tokens();
+  }
   constructor_config["enable_eplb"] = eplb_config.enabled;
   constructor_config["enable_attn_dp_weight_sharding"] =
       context.enable_attn_dp_weight_sharding();
