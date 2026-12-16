@@ -44,21 +44,26 @@ from transformers import AutoConfig
 
 from scripts.logger import logger
 
-LEGACY_LAYER_MTP_MODEL_TYPES = {
-    "deepseek_v3",
-    "deepseek_v32",
-    "glm4_moe",
-    "glm_moe_dsa",
-    "glm5_next",
+MTP_ARCHITECTURES = {
+    "deepseek_v3": "DeepseekMTPForCausalLM",
+    "deepseek_v32": "DeepseekV32MtpForCausalLM",
+    "deepseek_v4": "DeepseekV4MtpForCausalLM",
+    "glm4_moe": "Glm4MoeMtpForCausalLM",
+    "glm_moe_dsa": "GlmMoeDsaMtpForCausalLM",
+    "glm5_next": "Glm5NextMtpForCausalLM",
+    "glm_loop": "Glm54MtpForCausalLM",
+    "mimo": "MiMoMtpForCausalLM",
+    "qwen3_5": "Qwen3_5MtpForCausalLM",
+    "qwen3_5_text": "Qwen3_5MtpForCausalLM",
+    "qwen3_5_moe": "Qwen3_5MtpForCausalLM",
+    "qwen3_5_moe_text": "Qwen3_5MtpForCausalLM",
 }
-MIMO_MTP_MODEL_TYPES = {"mimo"}
+INDEXER_FIELDS = ("index_head_dim", "index_n_heads", "index_topk")
 _GLM5_NEXT_SHARED_MTP_KEYS = {
     "model.language_model.embed_tokens.weight": "model.embed_tokens.weight",
     "lm_head.weight": "lm_head.weight",
 }
-QWEN3_5_MODEL_TYPES = {"qwen3_5", "qwen3_5_text"}
-QWEN3_5_MOE_MODEL_TYPES = {"qwen3_5_moe", "qwen3_5_moe_text"}
-QWEN3_5_EXPORT_MODEL_TYPES = QWEN3_5_MODEL_TYPES | QWEN3_5_MOE_MODEL_TYPES
+QWEN3_5_EXPORT_MODEL_TYPES = {name for name in MTP_ARCHITECTURES if name.startswith("qwen3_5")}
 QWEN3_5_MTP_PREFIXES = ("mtp.", "model.mtp.")
 QWEN3_5_EMBEDDING_KEYS = (
     "model.language_model.embed_tokens.weight",
@@ -80,37 +85,14 @@ QWEN3_5_REQUIRED_MTP_KEYS = {
 }
 
 
-class ConfigView:
-    """Small dict-backed config wrapper matching the AutoConfig API used here."""
-
-    def __init__(self, data: dict[str, Any]) -> None:
-        self._data = data
-
-    def __getattr__(self, name: str) -> Any:
-        if name in self._data:
-            return self._data[name]
-        raise AttributeError(name)
-
-    def get(self, name: str, default: Any = None) -> Any:
-        return self._data.get(name, default)
-
-    def __contains__(self, name: str) -> bool:
-        return name in self._data
-
+class ConfigView(dict[str, Any]):
     def get_nested(self, path: str, default: Any = None) -> Any:
-        current: Any = self._data
+        current: Any = self
         for name in path.split("."):
             if not isinstance(current, dict) or name not in current:
                 return default
             current = current[name]
         return current
-
-    def has_nested(self, path: str) -> bool:
-        sentinel = object()
-        return self.get_nested(path, sentinel) is not sentinel
-
-    def to_dict(self) -> dict[str, Any]:
-        return copy.deepcopy(self._data)
 
 
 def load_config(input_dir: str) -> ConfigView:
@@ -129,8 +111,6 @@ def load_config(input_dir: str) -> ConfigView:
 
 
 def _is_positive_config_value(value: Any) -> bool:
-    if value is None:
-        return False
     try:
         return int(value) > 0
     except (TypeError, ValueError):
@@ -148,7 +128,7 @@ def detect_model_type(config: ConfigView) -> str:
     if "deepseek" in model_type or any("deepseek" in arch for arch in architecture_names):
         if "v4" in model_type or any("v4" in arch for arch in architecture_names):
             return "deepseek_v4"
-        if config.has_nested("index_head_dim") or config.has_nested("index_n_heads") or config.has_nested("index_topk"):
+        if any(key in config for key in INDEXER_FIELDS):
             return "deepseek_v32"
         return "deepseek_v3"
 
@@ -175,57 +155,9 @@ def detect_model_type(config: ConfigView) -> str:
     raise ValueError(f"Unable to detect model type from config. model_type={model_type}, architectures={architectures}")
 
 
-def get_mtp_layer_id(config: ConfigView, model_type: str) -> int:
-    """Get MTP layer ID based on model type."""
-    num_hidden_layers = config.get("num_hidden_layers", config.get_nested("text_config.num_hidden_layers"))
-    if num_hidden_layers is None:
-        raise ValueError("'num_hidden_layers' not found in model config.")
-
-    if model_type in LEGACY_LAYER_MTP_MODEL_TYPES:
-        return int(num_hidden_layers)
-
-    raise ValueError(f"Unsupported model type for MTP export: {model_type}")
-
-
 def _skip_duplicate_shared_mtp_key(model_type: str, key: str, new_key: str, exported_keys: Collection[str]) -> bool:
     """Keep draft-owned shared weights and their quantization metadata."""
     return model_type == "glm5_next" and key in _GLM5_NEXT_SHARED_MTP_KEYS and new_key in exported_keys
-
-
-def get_mtp_model_type(model_type: str) -> str:
-    """Get the MTP model type name for the output config."""
-    mapping = {
-        "deepseek_v3": "deepseek_v3_mtp",
-        "deepseek_v32": "deepseek_v32_mtp",
-        "deepseek_v4": "deepseek_v4_mtp",
-        "glm4_moe": "glm4_moe_mtp",
-        "glm_moe_dsa": "glm_moe_dsa_mtp",
-        "glm5_next": "glm5_next_mtp",
-        "mimo": "mimo_mtp",
-        "qwen3_5": "qwen3_5_mtp",
-        "qwen3_5_text": "qwen3_5_mtp",
-        "qwen3_5_moe": "qwen3_5_moe_mtp",
-        "qwen3_5_moe_text": "qwen3_5_moe_mtp",
-    }
-    return mapping.get(model_type, f"{model_type}_mtp")
-
-
-def get_mtp_architecture(model_type: str) -> str:
-    """Get the architecture name for the output config."""
-    mapping = {
-        "deepseek_v3": "DeepseekMTPForCausalLM",
-        "deepseek_v32": "DeepseekV32MtpForCausalLM",
-        "deepseek_v4": "DeepseekV4MtpForCausalLM",
-        "glm4_moe": "Glm4MoeMtpForCausalLM",
-        "glm_moe_dsa": "GlmMoeDsaMtpForCausalLM",
-        "glm5_next": "Glm5NextMtpForCausalLM",
-        "mimo": "MiMoMtpForCausalLM",
-        "qwen3_5": "Qwen3_5MtpForCausalLM",
-        "qwen3_5_text": "Qwen3_5MtpForCausalLM",
-        "qwen3_5_moe": "Qwen3_5MtpForCausalLM",
-        "qwen3_5_moe_text": "Qwen3_5MtpForCausalLM",
-    }
-    return mapping.get(model_type, "MtpForCausalLM")
 
 
 def get_mtp_layer_count(config: ConfigView, model_type: str) -> int:
@@ -258,27 +190,14 @@ def get_mtp_layer_count(config: ConfigView, model_type: str) -> int:
     )
 
 
-def _is_dsa_mtp_model(model_type: str) -> bool:
-    return model_type in {"deepseek_v32", "glm_moe_dsa"}
-
-
-def _has_dsa_indexer(config: ConfigView) -> bool:
-    return (
-        _is_positive_config_value(config.get("index_n_heads"))
-        and _is_positive_config_value(config.get("index_head_dim"))
-        and _is_positive_config_value(config.get("index_topk"))
-    )
-
-
 def _update_mtp_dsa_topk_config(
     updates: dict[str, Any],
     config: ConfigView,
     model_type: str,
 ) -> None:
-    if not _is_dsa_mtp_model(model_type) or not _has_dsa_indexer(config):
+    if model_type not in {"deepseek_v32", "glm_moe_dsa"} or not config.get("index_share_for_mtp_iteration"):
         return
-
-    if not bool(config.get("index_share_for_mtp_iteration", False)):
+    if not all(_is_positive_config_value(config.get(key)) for key in INDEXER_FIELDS):
         return
 
     index_topk_freq = int(config.get("index_topk_freq", 1) or 1)
@@ -294,17 +213,19 @@ def _update_mtp_dsa_topk_config(
             updates[key] = value
 
 
-def update_and_save_config(config: ConfigView, output_dir: str, model_type: str, mtp_layer_count: int) -> None:
-    """Update and save config for MTP model."""
-    new_config = config.to_dict()
-    mtp_model_type = get_mtp_model_type(model_type)
-    mtp_architecture = get_mtp_architecture(model_type)
+def build_mtp_config(config: ConfigView, model_type: str) -> dict[str, Any]:
+    mtp_layer_count = get_mtp_layer_count(config, model_type)
+    qwen = model_type in QWEN3_5_EXPORT_MODEL_TYPES
+    if not qwen and mtp_layer_count != 1:
+        raise ValueError(f"Only 1 MTP layer is supported, but found {mtp_layer_count}.")
 
+    new_config = copy.deepcopy(config)
+    draft_type = model_type.removesuffix("_text")
     updates = {
         "num_hidden_layers": mtp_layer_count,
         "num_nextn_predict_layers": mtp_layer_count,
-        "architectures": [mtp_architecture],
-        "model_type": mtp_model_type,
+        "architectures": [MTP_ARCHITECTURES[model_type]],
+        "model_type": f"{draft_type}_mtp",
         "quantization_config": "",
         "first_k_dense_replace": 0,
     }
@@ -312,33 +233,31 @@ def update_and_save_config(config: ConfigView, output_dir: str, model_type: str,
     if model_type == "deepseek_v4":
         updates["num_hash_layers"] = 0
 
-    if model_type in QWEN3_5_EXPORT_MODEL_TYPES:
+    if qwen:
         updates["mtp_num_hidden_layers"] = mtp_layer_count
 
     _update_mtp_dsa_topk_config(updates, config, model_type)
 
-    if model_type == "glm5_next":
+    if model_type in {"glm5_next", "glm_loop"}:
         updates.update(
-            # GLM-5.3 uses KPool indices; the draft computes its own top-k.
             index_share_for_mtp_iteration=False,
-            layer_types=["deepseek_sparse_attention"] * mtp_layer_count,
-            mlp_layer_types=["sparse"] * mtp_layer_count,
-            indexer_types=["full"] * mtp_layer_count,
+            layer_types=["full_attention" if model_type == "glm_loop" else "deepseek_sparse_attention"],
+            mlp_layer_types=["sparse"],
+            indexer_types=["full"],
+        )
+        if model_type == "glm_loop":
+            updates["quantization_config"] = config.get("quantization_config")
+        if isinstance(new_config.get("text_config"), dict):
+            new_config["text_config"].update(updates)
+    elif qwen and isinstance(new_config.get("text_config"), dict):
+        new_config["text_config"].update(
+            num_hidden_layers=mtp_layer_count,
+            mtp_num_hidden_layers=mtp_layer_count,
+            layer_types=["full_attention"] * mtp_layer_count,
         )
 
     new_config.update(updates)
-
-    # The C++ GLM loader reads text_config; both views describe the draft.
-    if model_type == "glm5_next" and isinstance(new_config.get("text_config"), dict):
-        new_config["text_config"].update(updates)
-
-    if model_type in QWEN3_5_EXPORT_MODEL_TYPES and isinstance(new_config.get("text_config"), dict):
-        new_config["text_config"]["num_hidden_layers"] = mtp_layer_count
-        new_config["text_config"]["mtp_num_hidden_layers"] = mtp_layer_count
-        new_config["text_config"]["layer_types"] = ["full_attention"] * mtp_layer_count
-
-    with open(os.path.join(output_dir, "config.json"), "w") as f:
-        json.dump(new_config, f, indent=2, ensure_ascii=False, sort_keys=True)
+    return new_config
 
 
 def copy_non_safetensors_files(input_dir: str, output_dir: str) -> None:
@@ -350,26 +269,32 @@ def copy_non_safetensors_files(input_dir: str, output_dir: str) -> None:
     logger.info(f"All non-safetensors files have been copied to {output_dir}")
 
 
-def get_mtp_weight_prefix(config: ConfigView, model_type: str) -> str:
+def get_mtp_weight_prefix(config: ConfigView, model_type: str) -> str | None:
+    if model_type not in MTP_ARCHITECTURES:
+        raise ValueError(f"Unsupported model type for MTP export: {model_type}")
+    if model_type in QWEN3_5_EXPORT_MODEL_TYPES:
+        return None
     if model_type == "deepseek_v4":
         return "mtp.0."
-    if model_type in MIMO_MTP_MODEL_TYPES:
-        # MiMo checkpoint stores MTP weights at "model.mtp_layers.0." (0-indexed).
+    if model_type == "mimo":
         return "model.mtp_layers.0."
-    if model_type == "glm5_next":
-        return f"model.language_model.layers.{get_mtp_layer_id(config, model_type)}."
-    return f"model.layers.{get_mtp_layer_id(config, model_type)}"
+    layer = int(config.get("num_hidden_layers", config.get_nested("text_config.num_hidden_layers")) or 0)
+    if layer <= 0:
+        raise ValueError("MTP export requires a positive num_hidden_layers.")
+    root = "model.language_model" if model_type in {"glm5_next", "glm_loop"} else "model"
+    return f"{root}.layers.{layer}."
 
 
 def map_mtp_key(key: str, prefix: str, model_type: str) -> str | None:
     if key == "rot.weight":
         return "model.rot.weight"
 
+    if model_type == "glm5_next" and key in _GLM5_NEXT_SHARED_MTP_KEYS:
+        return _GLM5_NEXT_SHARED_MTP_KEYS[key]
+    if not key.startswith(prefix):
+        return None
+
     if model_type == "glm5_next":
-        if key in _GLM5_NEXT_SHARED_MTP_KEYS:
-            return _GLM5_NEXT_SHARED_MTP_KEYS[key]
-        if not key.startswith(prefix):
-            return None
         relative_key = key[len(prefix) :]
         if relative_key == "shared_head.norm.weight":
             return "model.norm.weight"
@@ -379,21 +304,13 @@ def map_mtp_key(key: str, prefix: str, model_type: str) -> str | None:
             return "model." + relative_key
         return "model.layers.0." + relative_key
 
-    if not key.startswith(prefix):
-        return None
-
-    if model_type == "deepseek_v4":
-        return key.replace(prefix, "model.layers.0.", 1)
-
-    if model_type in MIMO_MTP_MODEL_TYPES:
-        # MiMo checkpoint stores MTP weights at "model.mtp_layers.0.*".
-        # MiMoMtpModelImpl loads directly from "mtp_layers.0.*", so no
-        # key remapping is needed — return the original key unchanged.
+    if model_type == "mimo":
         return key
-
-    if any(special in key for special in ["embed_tokens", "shared_head", "enorm", "hnorm", "eh_proj"]):
-        return key.replace(prefix, "model", 1)
-    return key.replace(prefix, "model.layers.0", 1)
+    if model_type != "deepseek_v4" and any(
+        special in key for special in ("embed_tokens", "shared_head", "enorm", "hnorm", "eh_proj")
+    ):
+        return key.replace(prefix, "model.", 1)
+    return key.replace(prefix, "model.layers.0.", 1)
 
 
 def update_quant_model_description(input_dir: str, output_dir: str, prefix: str, model_type: str) -> None:
@@ -467,9 +384,7 @@ def block_dequant(
     return x_dq_block.to(torch.bfloat16)
 
 
-def export_mtp_layer_parameters(input_dir: str, output_dir: str, config: ConfigView, model_type: str) -> None:
-    """Export MTP layer parameters for the specified model type."""
-    prefix = get_mtp_weight_prefix(config, model_type)
+def export_mtp_layer_parameters(input_dir: str, output_dir: str, prefix: str, model_type: str) -> None:
     params = {}
 
     for filename in os.listdir(input_dir):
@@ -598,7 +513,7 @@ if __name__ == "__main__":
         "--model-type",
         type=str,
         default=None,
-        help="Model type (deepseek_v3, deepseek_v32, deepseek_v4, glm4_moe, glm_moe_dsa, mimo, qwen3_5, qwen3_5_moe). If not specified, will auto-detect. Note: DeepSeek V3 and R1 use 'deepseek_v3', V3.2 uses 'deepseek_v32', V4 uses 'deepseek_v4'.",
+        help=f"Model type ({', '.join(MTP_ARCHITECTURES)}). Auto-detected if omitted. Use deepseek_v3 for R1.",
     )
     args = parser.parse_args()
 
@@ -611,21 +526,19 @@ if __name__ == "__main__":
 
     logger.info(f"Detected model type: {model_type}")
 
-    mtp_layer_count = get_mtp_layer_count(config, model_type)
-    if model_type not in QWEN3_5_EXPORT_MODEL_TYPES and mtp_layer_count != 1:
-        raise ValueError(f"Only 1 MTP layer is supported, but found {mtp_layer_count}.")
-
-    logger.info(f"MTP layer count: {mtp_layer_count}")
+    prefix = get_mtp_weight_prefix(config, model_type)
+    draft_config = build_mtp_config(config, model_type)
+    logger.info(f"MTP layer count: {draft_config['num_hidden_layers']}")
 
     os.makedirs(args.output_dir, exist_ok=True)
     copy_non_safetensors_files(args.input_dir, args.output_dir)
-    update_and_save_config(config, args.output_dir, model_type, mtp_layer_count)
+    with open(os.path.join(args.output_dir, "config.json"), "w") as f:
+        json.dump(draft_config, f, indent=2, ensure_ascii=False, sort_keys=True)
 
-    if model_type in QWEN3_5_EXPORT_MODEL_TYPES:
+    if prefix is None:
         export_qwen3_5_mtp_parameters(args.input_dir, args.output_dir, config)
     else:
-        prefix = get_mtp_weight_prefix(config, model_type)
         update_quant_model_description(args.input_dir, args.output_dir, prefix, model_type)
-        export_mtp_layer_parameters(args.input_dir, args.output_dir, config, model_type)
+        export_mtp_layer_parameters(args.input_dir, args.output_dir, prefix, model_type)
 
     logger.info(f"MTP model exported successfully to: {args.output_dir}")
