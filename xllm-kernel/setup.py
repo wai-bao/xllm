@@ -17,6 +17,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
     from torch.utils.cpp_extension import BuildExtension, CppExtension
 
     npu_root = Path(npu_spec.origin).parent
+    op_param_maker = npu_root / "include/torch_npu/csrc/framework/OpParamMaker.h"
+    has_deterministic_level = "ApplyDeterministicLevel" in op_param_maker.read_text()
     ascend_root = Path(os.environ.get("NPU_HOME_PATH") or os.environ["ASCEND_HOME_PATH"])
     atb_root = Path(os.environ["ATB_HOME_PATH"])
     ascendc_opp = Path("xllm_kernel/ascendc_opp")
@@ -143,6 +145,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
             ],
             library_dirs=[str(npu_root / "lib"), str(ascend_root / "lib64"), str(atb_root / "lib")],
             libraries=["torch_npu", "atb", "hccl", "hcomm", "opapi_nn", "dl"],
+            define_macros=[("XLLM_HAS_APPLY_DETERMINISTIC_LEVEL", "1")] if has_deterministic_level else [],
             extra_compile_args=["-O2", "-fvisibility=hidden", "-fvisibility-inlines-hidden"],
         )
     )

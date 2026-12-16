@@ -14,6 +14,7 @@
  * ==============================================================================
  */
 
+#include <acl/acl.h>
 #include <c10/util/Exception.h>
 #include <glog/logging.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
