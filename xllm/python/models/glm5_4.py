@@ -42,7 +42,6 @@ from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.layers.moe_parallel import shared_expert_stream
 from xllm.python.model_executor.cp_utils import CpContext, cp_merge_rows, cp_shard_positions, cp_shard_rows
 from xllm.python.model_executor.forward_context import (
-    AclGraphTask,
     get_forward_context,
     in_acl_graph,
     record_layer_event,
@@ -760,16 +759,6 @@ def _decode_requests(
     return requests, torch.where(slots >= 0, slots, padding_slots)
 
 
-def _paged_slots(
-    block_table: torch.Tensor, lengths: torch.Tensor, positions: torch.Tensor, page_size: int
-) -> torch.Tensor:
-    # Fixed-width graph gathers may include masked positions. Read those
-    # from a live page so the unused part of the table is never accessed.
-    live = torch.minimum(positions.clamp_min(0), lengths.clamp_min(1) - 1)
-    pages = block_table.gather(1, live // page_size).long()
-    return pages * page_size + live % page_size
-
-
 def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     left, right = x[..., ::2], x[..., 1::2]
     return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1)
@@ -943,53 +932,15 @@ def _attention_linear(layer: _MxLinear, x: torch.Tensor) -> torch.Tensor:
     return x.to(torch.bfloat16) @ weight
 
 
-_KV_SCALE_GROUP = 128
-_FP8_MAX = 448.0
-_SHORT_PREFILL_MAX = 256
-
-
-def _pack_fp8_kv(values: torch.Tensor) -> torch.Tensor:
-    """Pack E4M3 latent and continuous FP32 scales into the allocated BF16 rows."""
-    groups = values.float().unflatten(-1, (-1, _KV_SCALE_GROUP))
-    scales = groups.abs().amax(dim=-1, keepdim=True) / _FP8_MAX
-    divisor = torch.where(scales > 0, scales, 1.0)
-    codes = (groups / divisor).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
-    packed = torch.cat((codes.flatten(-2).view(torch.uint8), scales.squeeze(-1).view(torch.uint8)), dim=-1)
-    return F.pad(packed, (0, values.shape[-1] * 2 - packed.shape[-1])).view(values.dtype)
-
-
-def _unpack_fp8_kv(packed: torch.Tensor, *, keep_fp32: bool = False) -> torch.Tensor:
-    width = packed.shape[-1]
-    raw = packed.view(torch.uint8)
-    codes = raw[..., :width].contiguous().view(torch.float8_e4m3fn).float()
-    scales = raw[..., width : width + 4 * (width // _KV_SCALE_GROUP)].contiguous().view(torch.float32)
-    latent = (codes.unflatten(-1, (-1, _KV_SCALE_GROUP)) * scales.unsqueeze(-1)).flatten(-2)
-    return latent if keep_fp32 else latent.to(packed.dtype)
-
-
 def _gather_bank(
     storage: tuple[torch.Tensor, torch.Tensor],
     slots: torch.Tensor,
     indices: torch.Tensor,
-    fp8_kv: bool,
-    *,
-    keep_fp32: bool = False,
 ) -> torch.Tensor:
-    return _read_bank(storage, slots[indices.clamp_min(0)], fp8_kv, keep_fp32=keep_fp32)
-
-
-def _read_bank(
-    storage: tuple[torch.Tensor, torch.Tensor],
-    slots: torch.Tensor,
-    fp8_kv: bool,
-    *,
-    keep_fp32: bool = False,
-) -> torch.Tensor:
+    slots = slots[indices.clamp_min(0)]
     key, rope = storage
     physical_slots = slots.flatten()
     latent = key.index_select(0, physical_slots)
-    if fp8_kv:
-        latent = _unpack_fp8_kv(latent, keep_fp32=keep_fp32)
     rotary = rope.index_select(0, physical_slots).to(latent.dtype)
     return torch.cat((latent, rotary), dim=-1).reshape(*slots.shape, key.shape[-1] + rope.shape[-1])
 
@@ -1014,107 +965,6 @@ def _decode_bank(
     return output.squeeze(2), lse.squeeze(2)
 
 
-def _decode_bank_graph(
-    query: torch.Tensor,
-    keys: torch.Tensor,
-    latent_dim: int,
-    scale: float,
-    row: int | None = None,
-    *,
-    device_lengths: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    context = get_forward_context()
-    lengths = context.metadata.kv_seq_lens_host_values
-    width = keys.shape[1]
-
-    def actual_lengths() -> list[int]:
-        if row is not None:
-            return [min(width, lengths[row])]
-        return [min(width, length) for length in lengths]
-
-    query_latent, query_rope = query.split((latent_dim, query.shape[-1] - latent_dim), dim=-1)
-    key_latent, key_rope = keys.split((latent_dim, keys.shape[-1] - latent_dim), dim=-1)
-    q = query_latent.unsqueeze(2).contiguous()
-    k = key_latent.unsqueeze(1).contiguous()
-    q_rope = query_rope.unsqueeze(2).contiguous()
-    k_rope = key_rope.unsqueeze(1).contiguous()
-    if device_lengths is not None:
-        # Prelaunch knows the accepted KV lengths only on device. A fixed
-        # FIA mask lets the draft consume them without a host synchronization.
-        offsets = torch.arange(width, device=keys.device)
-        mask = offsets >= device_lengths.clamp_min(1).reshape(-1, 1, 1, 1)
-        output, lse = torch_npu.npu_fused_infer_attention_score_v2(
-            q,
-            k,
-            k,
-            query_rope=q_rope,
-            key_rope=k_rope,
-            atten_mask=mask,
-            num_query_heads=query.shape[1],
-            num_key_value_heads=1,
-            input_layout="BNSD",
-            softmax_scale=scale,
-            return_softmax_lse=True,
-        )
-        return output.squeeze(2), lse.squeeze(2)
-
-    if lengths is None:
-        raise RuntimeError("GLM-5.4 FIA capture requires host KV lengths")
-    graph = context.acl_graph
-    if graph is not None:
-        # Graph task updates retain their argument tensors. Stage inputs in
-        # stable buffers shared by the serial FIA tasks on the graph stream.
-        inputs = (q, k, q_rope, k_rope)
-        input_key = (_decode_bank_graph, "inputs", tuple(t.shape for t in inputs), q.dtype)
-        staging = context.layer_shared_cache.get(input_key)
-        if staging is None:
-            staging = tuple(torch.empty_like(t) for t in inputs)
-            context.layer_shared_cache[input_key] = staging
-        for target, value in zip(staging, inputs, strict=True):
-            target.copy_(value)
-        q, k, q_rope, k_rope = staging
-    kwargs = dict(
-        query_rope=q_rope,
-        key_rope=k_rope,
-        num_query_heads=query.shape[1],
-        num_key_value_heads=1,
-        input_layout="BNSD",
-        softmax_scale=scale,
-        return_softmax_lse=True,
-    )
-    if graph is None:
-        output, lse = torch_npu.npu_fused_infer_attention_score_v2(q, k, k, actual_seq_kvlen=actual_lengths(), **kwargs)
-        return output.squeeze(2), lse.squeeze(2)
-
-    output = torch.empty_like(q)
-    lse = torch.empty((*q.shape[:-1], 1), dtype=torch.float32, device=q.device)
-    # FIA tasks execute serially on the graph stream. Keep one workspace per
-    # shape across physical layers and loop iterations. Each update closure
-    # retains this allocation at the address recorded by the graph.
-    workspace_key = (_decode_bank_graph, q.shape, k.shape, q.dtype)
-    workspace = context.layer_shared_cache.get(workspace_key)
-    if workspace is None:
-        workspace = torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(q, k, k, **kwargs)
-        context.layer_shared_cache[workspace_key] = workspace
-
-    def update() -> None:
-        torch.ops.npu.npu_fused_infer_attention_score_v2.out(
-            q, k, k, actual_seq_kvlen=actual_lengths(), workspace=workspace, out=[output, lse], **kwargs
-        )
-
-    stream = graph.stream
-    event = torch.npu.ExternalEvent()
-    event.wait(stream)
-    event.reset(stream)
-    torch.npu.graph_task_group_begin(stream)
-    try:
-        update()
-    finally:
-        handle = torch.npu.graph_task_group_end(stream)
-    graph.tasks.append(AclGraphTask(event, handle, update))
-    return output.squeeze(2), lse.squeeze(2)
-
-
 def _merge_banks(
     prefix: torch.Tensor, prefix_lse: torch.Tensor, window: torch.Tensor, window_lse: torch.Tensor
 ) -> torch.Tensor:
@@ -1125,26 +975,6 @@ def _merge_banks(
     prefix = prefix.masked_fill(prefix_empty, 0)
     window = window.masked_fill(window_empty, 0)
     return (prefix.float() * (1 - window_weight) + window.float() * window_weight).to(prefix.dtype)
-
-
-def _attend_expanded(
-    q: torch.Tensor,
-    keys: torch.Tensor,
-    valid: torch.Tensor,
-    w_uk: torch.Tensor,
-    w_uv: torch.Tensor,
-    scale: float,
-) -> torch.Tensor:
-    latent_dim = w_uk.shape[-1]
-    latent, rotary = keys.split((latent_dim, keys.shape[-1] - latent_dim), dim=-1)
-    # Short prefill shares a single contiguous causal history for all query rows.
-    latent = latent.squeeze(0)
-    rotary = rotary.expand(w_uk.shape[0], -1, -1)
-    key = torch.cat((latent @ w_uk.transpose(1, 2), rotary), dim=-1)
-    value = latent @ w_uv
-    scores = torch.bmm(q.transpose(0, 1).float(), key.float().transpose(1, 2)) * scale
-    probability = scores.masked_fill(~valid[None, ...], -torch.inf).softmax(dim=-1)
-    return torch.bmm(probability, value.float()).transpose(0, 1).to(q.dtype)
 
 
 def _decode_paged_banks(
@@ -1218,76 +1048,40 @@ def _attend(
     later_cycle: bool,
     latent_dim: int,
     scale: float,
-    fp8_kv: bool,
-    native_decode: bool,
     *,
-    reference_fp8_decode: bool = False,
-    batched_graph_fia: bool = False,
-    paged_sfa: bool = False,
-    device_graph_lengths: bool = False,
     page_size: int,
     graph_block_table: torch.Tensor | None = None,
 ) -> torch.Tensor:
     output = []
-    graph_decode = in_acl_graph()
-    if graph_decode and paged_sfa:
+    if in_acl_graph():
         return _decode_paged_banks(
             q, stored, prefix, requests, topk, later_cycle, latent_dim, scale, page_size, graph_block_table
         )
-    if graph_decode and batched_graph_fia:
-        metadata = get_forward_context().metadata
-        table = metadata.block_table
-        lengths = metadata.kv_seq_lens[:, None]
-        prefix_slots = _paged_slots(table, lengths, torch.cat(topk), page_size)
-        prefix_keys = _read_bank(prefix, prefix_slots, fp8_kv)
-        prefix_out, prefix_lse = _decode_bank_graph(
-            q, prefix_keys, latent_dim, scale, device_lengths=lengths if device_graph_lengths else None
-        )
-        if not later_cycle:
-            return prefix_out
-        window = torch.cat([rows.window_indices for rows in requests])
-        window_slots = _paged_slots(table, lengths, window, page_size)
-        window_keys = _read_bank(stored, window_slots, fp8_kv)
-        window_out, window_lse = _decode_bank_graph(q, window_keys, latent_dim, scale)
-        return _merge_banks(prefix_out, prefix_lse, window_out, window_lse)
-
     for rows, selected in zip(requests, topk, strict=True):
-        keep_fp32 = reference_fp8_decode and fp8_kv and not rows.prefill
         for start in range(0, rows.stop - rows.start, 8):
             stop = min(start + 8, rows.stop - rows.start)
             indices = selected[start:stop]
             query = q[rows.start + start : rows.start + stop]
-            if graph_decode:
-                prefix_slots = _paged_slots(rows.block_table, rows.causal_ends, indices, page_size)
-                prefix_keys = _read_bank(prefix, prefix_slots, fp8_kv)
-                prefix_out, prefix_lse = _decode_bank_graph(query, prefix_keys, latent_dim, scale, rows.start)
-                if later_cycle:
-                    window_slots = _paged_slots(rows.block_table, rows.causal_ends, rows.window_indices, page_size)
-                    window_keys = _read_bank(stored, window_slots, fp8_kv)
-                    window_out, window_lse = _decode_bank_graph(query, window_keys, latent_dim, scale, rows.start)
-                    prefix_out = _merge_banks(prefix_out, prefix_lse, window_out, window_lse)
-                output.append(prefix_out)
-                continue
             assert rows.slots is not None
             valid = (indices >= 0) & (indices < rows.causal_ends[start:stop, None])
-            if native_decode and not keep_fp32 and not rows.prefill and rows.stop - rows.start == 1:
+            if not rows.prefill and rows.stop - rows.start == 1:
                 live_indices = indices[valid].unsqueeze(0)
                 if live_indices.numel():
-                    prefix_keys = _gather_bank(prefix, rows.slots, live_indices, fp8_kv)
+                    prefix_keys = _gather_bank(prefix, rows.slots, live_indices)
                     prefix_out, prefix_lse = _decode_bank(query, prefix_keys, latent_dim, scale)
                 else:
                     prefix_out = torch.zeros_like(query[..., :latent_dim])
                     prefix_lse = query.new_full((*query.shape[:2], 1), -torch.inf, dtype=torch.float32)
                 if later_cycle:
-                    window_keys = _gather_bank(stored, rows.slots, rows.window_indices, fp8_kv)
+                    window_keys = _gather_bank(stored, rows.slots, rows.window_indices)
                     window_out, window_lse = _decode_bank(query, window_keys, latent_dim, scale)
                     prefix_out = _merge_banks(prefix_out, prefix_lse, window_out, window_lse)
                 output.append(prefix_out)
                 continue
-            keys = _gather_bank(prefix, rows.slots, indices, fp8_kv, keep_fp32=keep_fp32)
+            keys = _gather_bank(prefix, rows.slots, indices)
             if later_cycle:
                 window = rows.window_indices[start:stop]
-                window_keys = _gather_bank(stored, rows.slots, window, fp8_kv, keep_fp32=keep_fp32)
+                window_keys = _gather_bank(stored, rows.slots, window)
                 keys = torch.cat((keys, window_keys), dim=1)
                 valid = torch.cat((valid, window >= 0), dim=1)
             scores = torch.bmm(query.float(), keys.float().transpose(1, 2)) * scale
@@ -1300,13 +1094,6 @@ def _attend(
 class _Mla(Attention):
     def __init__(self, cfg: dict, layer_id: int, device: torch.device, size: int) -> None:
         self.shared_mx_prolog = cfg.get("shared_mx_prolog", False)
-        self.expanded_prefill = cfg.get("expanded_prefill", False)
-        self.fp8_kv = cfg.get("fp8_kv", False)
-        self.paged_sfa = cfg.get("paged_sfa", False)
-        self.native_decode = cfg.get("native_decode", False)
-        self.reference_fp8_decode = cfg.get("reference_fp8_decode", False)
-        self.device_graph_lengths = cfg.get("device_graph_lengths", False)
-        self.batched_graph_fia = cfg.get("batched_graph_fia", False) or self.device_graph_lengths
         self.index_topk = cfg["index_topk"]
         self.projection_parts = cfg.get("tp_projection_parts", 1)
         self.projection_part = cfg.get("cp_rank", 0)
@@ -1383,13 +1170,6 @@ class _Mla(Attention):
         if cache.key is None or cache.value is None:
             raise ValueError("GLM-5.4 requires separate MLA latent and rotary caches")
         latent = self.kv_norm(k_c)
-        if self.fp8_kv:
-            latent = _pack_fp8_kv(latent)
-            if self.paged_sfa:
-                # Store the exact BF16 values consumed by FIA in the same
-                # allocation. The FP8 quantizer and its continuous scales
-                # still determine every cached latent.
-                latent = _unpack_fp8_kv(latent)
         rotary = _rope(k_rope[:, None], cos, sin).squeeze(1)
         if pcp is not None:
             # Both Loop cycles write their own KV bank. Exchange only the
@@ -1406,7 +1186,6 @@ class _Mla(Attention):
         else:
             write_slots = slots
         cache.key.view(-1, self.latent).index_copy_(0, write_slots, latent)
-        packed_kv = self.fp8_kv and not self.paged_sfa
         cache.value.view(-1, self.rope).index_copy_(0, write_slots, rotary)
         if source is None and self.indexer is not None:
             if cache.index is None:
@@ -1420,34 +1199,6 @@ class _Mla(Attention):
             if sharded_kv is None
             else sharded_kv.materialize(cache, current_kv)
         )
-        if (
-            self.expanded_prefill
-            and source is None
-            and all(
-                rows.prefill
-                and rows.slots is not None
-                and rows.slots.numel() <= min(_SHORT_PREFILL_MAX, self.index_topk)
-                for rows in requests
-            )
-        ):
-            expanded_q = torch.cat((q_nope, q_rope), dim=-1)
-            expanded = []
-            for rows in requests:
-                assert rows.slots is not None
-                positions = torch.arange(rows.slots.numel(), device=x.device)
-                keys = _gather_bank(stored, rows.slots, positions[None, :], packed_kv)
-                expanded.append(
-                    _attend_expanded(
-                        expanded_q[rows.start : rows.stop],
-                        keys,
-                        positions < rows.causal_ends[:, None],
-                        self.w_uk,
-                        self.w_uv,
-                        self.scale,
-                    )
-                )
-            return self._project_rows(torch.cat(expanded), pcp), topk
-
         q_latent = torch.bmm(q_nope.transpose(0, 1).contiguous(), self.w_uk).transpose(0, 1)
         q = torch.cat((q_latent, q_rope), dim=-1)
         prefix = stored
@@ -1470,12 +1221,6 @@ class _Mla(Attention):
             source is not None,
             self.latent,
             self.scale,
-            packed_kv,
-            self.native_decode,
-            reference_fp8_decode=self.reference_fp8_decode,
-            batched_graph_fia=self.batched_graph_fia,
-            paged_sfa=self.paged_sfa,
-            device_graph_lengths=self.device_graph_lengths,
             page_size=cache.key.shape[1],
             graph_block_table=sharded_kv.compact_table if in_acl_graph() and sharded_kv is not None else None,
         )
@@ -1859,40 +1604,27 @@ def _loop_config(config: dict) -> tuple[dict, torch.device, int, int]:
         raise ValueError("GLM-5.4 experts must divide evenly across EP ranks")
     if current_platform.get_ascend_soc_generation() != "a5":
         raise ValueError("GLM-5.4 requires Ascend A5")
-    # Keep MLA latent
-    # cache values in BF16 for OPD precision on both eager and ACL Graph.
     quant = root.get("quantization_config")
-    if not quant or quant.get("quant_method") != "mxfp8":
+    if E8M0 is None or not quant or quant.get("quant_method") != "mxfp8":
         raise ValueError("GLM-5.4 requires MXFP8 weights")
     cfg.update(
-        fused_swiglu=quant is not None,
+        fused_swiglu=True,
         fused_expert_gmm1=False,
         fused_residual_norm=True,
         ordered_ffn_reduce=False,
-        expanded_prefill=False,
         o_proj_ceil=True,
-        fp8_kv=False,
-        reference_fp8_decode=False,
         native_topk=True,
         ordered_topk=False,
-        native_decode=True,
-        batched_graph_fia=False,
         shared_expert_overlap=True,
         draft_graph=bool(config.get("enable_graph", False)),
-        shared_mx_prolog=quant is not None,
+        shared_mx_prolog=True,
         owner_routing=True,
-        paged_sfa=True,
         first_draft_prelaunch=(
             dp_size == 1
             and bool(config.get("enable_graph", False))
             and bool(config.get("enable_schedule_overlap", False))
         ),
     )
-    if cfg["paged_sfa"]:
-        if cfg["fp8_kv"] and cfg["reference_fp8_decode"]:
-            raise ValueError("GLM-5.4 FP32 reference decode requires the packed FP8 KV cache")
-    if cfg["fp8_kv"] and cfg["kv_lora_rank"] % _KV_SCALE_GROUP:
-        raise ValueError("GLM-5.4 FP8 KV requires complete 128-value latent groups")
     if (quant["quant_method"], quant["fmt"], quant["scale_fmt"], quant["weight_block_size"]) != (
         "mxfp8",
         "e4m3",
@@ -1907,8 +1639,6 @@ def _loop_config(config: dict) -> tuple[dict, torch.device, int, int]:
     if config.get("enable_graph"):
         if cfg["ep_size"] <= 1:
             raise ValueError("GLM-5.4 ACL Graph requires expert parallel dispatch")
-        if not cfg["native_decode"] or (cfg["fp8_kv"] and cfg["reference_fp8_decode"]):
-            raise ValueError("GLM-5.4 ACL Graph requires native FIA decode")
     if cp_size not in (1, 2) or config.get("layerwise_split_size", 1) != 1:
         raise ValueError("GLM-5.4 requires CP1 or CP2 and a single layerwise split")
     cfg["replica_local_dp"] = dp_size > 1 and not cfg["cross_dp_ep"]
@@ -2049,7 +1779,6 @@ class _Glm54MtpModel(nn.Module):
             "mlp_layer_types": ["sparse"],
             "indexer_types": ["full"],
             "reuse_mtp_topk": self.supports_mtp_topk_reuse,
-            "device_graph_lengths": self.first_draft_prelaunch,
         }
         self.layer = _DecoderLayer(draft_cfg, 0, device, rank, size)
         rope = cfg["qk_rope_head_dim"]
