@@ -55,5 +55,6 @@ using Glm5NextVLMultimodalProcessor = MultimodalProcessor<GLM4VPromptProcessor,
                                                           Glm4VVideoProcessor>;
 
 REGISTER_MULTIMODAL_PROCESSOR(glm5_next, Glm5NextVLMultimodalProcessor);
+REGISTER_MULTIMODAL_PROCESSOR(glm_loop, Glm5NextVLMultimodalProcessor);
 
 }  // namespace xllm
