@@ -269,6 +269,13 @@ target_link_libraries(cust_opapi PRIVATE
     "${ASCEND_CANN_PACKAGE_PATH}/lib64/libnnopbase.so"
 )
 
+if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    enable_language(ASC)
+    set_source_files_properties(reduce_add_rms_norm.asc PROPERTIES LANGUAGE ASC COMPILE_OPTIONS --npu-arch=dav-2201)
+    target_sources(cust_opapi PRIVATE reduce_add_rms_norm.asc)
+    target_link_libraries(cust_opapi PRIVATE ascendc_runtime ascendcl runtime)
+endif()
+
 set(generated_proto "${ASCEND_AUTOGEN_PATH}/op_proto.cc")
 file(GLOB generated_fallback CONFIGURE_DEPENDS "${ASCEND_AUTOGEN_PATH}/fallback_*.cpp")
 npu_op_library(cust_op_proto GRAPH
@@ -487,7 +494,6 @@ npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexer
     -mllvm -cce-vf-remove-membar=false -mllvm -cce-aicore-hoist-movemask=false
     "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${qli}/op_kernel")
 if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
-    add_subdirectory(tp_add_rms_norm)
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelQuantLightningIndexerV3Va
         KERNEL_DIR quant_lightning_indexer_v2_va/op_kernel KERNEL_FILE xllm_kernel_quant_lightning_indexer_v3_va.cpp)
     npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexerV3Va

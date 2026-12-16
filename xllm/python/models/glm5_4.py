@@ -20,9 +20,8 @@ import json
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
 from pathlib import Path
-from typing import Protocol
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.nn.functional as F
@@ -30,78 +29,71 @@ import torch_npu
 from torch import nn
 
 from scripts.logger import logger
-from xllm.python import distributed
-from xllm.python.attention.backend import AttentionMetadata, LayerCache
+from xllm.python import distributed, kernels
+from xllm.python.attention.backend import AttentionMetadata, LayerCache, host_request_spans
 from xllm.python.attention.kv_shard_layout import KVShardLayout
-from xllm.python.kernels_npu.sparse_attention import lightning_indexer, sparse_flash_attention_lse
+from xllm.python.kernels_npu.mla import mla_decode_bank
+from xllm.python.kernels_npu.sparse_attention import PagedSparseDecode, merge_mla_banks
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
-from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.layers.moe_parallel import shared_expert_stream
 from xllm.python.model_executor.cp_utils import CpContext, cp_merge_rows, cp_shard_positions, cp_shard_rows
 from xllm.python.model_executor.forward_context import (
+    ForwardContext,
     get_forward_context,
     in_acl_graph,
     record_layer_event,
     wait_for_kv_layer,
 )
-from xllm.python.model_loader.scoped_weight_loader import StateDictLike
+from xllm.python.model_loader.scoped_weight_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
+from xllm.python.models.deepseek_v32 import create_hadamard_matrix
 from xllm.python.platform import current_platform
 
 
-class NamedStateDict(StateDictLike, Protocol):
-    def keys(self) -> Sequence[str]: ...
+class Glm54WeightLoader(ScopedWeightLoader):
+    def __init__(self, shards: Sequence[StateDictLike], parallel_config: dict[str, Any]) -> None:
+        super().__init__(shards)
+        self.size, self.rank = parallel_config["tp_size"], parallel_config["tp_rank"]
 
+    @staticmethod
+    def _build_state_dict_index(state_dicts: Sequence[StateDictLike]) -> dict[str, StateDictLike]:
+        index = {}
+        for shard in state_dicts:
+            keys = getattr(shard, "keys", None)
+            if keys is None:
+                raise TypeError("GLM-5.4 requires enumerable checkpoint keys")
+            for name in keys():
+                if name in index:
+                    raise ValueError(f"Duplicate GLM weight: {name}")
+                index[name] = shard
+        return index
 
-class Glm54Checkpoint:
-    def __init__(self, shards: Sequence[NamedStateDict]) -> None:
-        self._shards = {name: shard for shard in shards for name in shard.keys()}
+    def load_sharded(self, weight: torch.Tensor, name: str, dim: int) -> None:
+        self.load_tensor(weight, name, dim=dim, rank=self.rank, world_size=self.size)
 
-    def has(self, name: str) -> bool:
-        return name in self._shards
+    def mtp_projection(self) -> str:
+        keys = [name for name in self._state_dict_by_key if name.endswith(".eh_proj.weight")]
+        if len(keys) != 1:
+            raise ValueError("GLM-5.4 requires exactly one MTP projection")
+        return keys[0]
 
-    def get(self, name: str) -> torch.Tensor:
-        return self._shards[name].get_tensor(name)
-
-    def projection(self, name: str, rank: int = 0, size: int = 1, dim: int = 0) -> torch.Tensor:
-        weight = self.get(name + ".weight")
-        if weight.shape[dim] % size:
-            raise ValueError(f"Cannot shard {name} across {size} ranks")
-        shard = weight.chunk(size, dim)[rank]
+    def projection(self, name: str, dim: int | None = None) -> torch.Tensor:
+        weight = self.get_tensor(name + ".weight")
+        shard = weight if dim is None else self.shard_value(weight, name, dim, self.rank, self.size)
         if weight.dtype == torch.bfloat16:
             return shard.contiguous()
-        scale = self.get(name + ".weight_scale_inv")
-        if (
-            weight.dtype != torch.float8_e4m3fn
-            or scale.dtype != torch.uint8
-            or scale.shape != (weight.shape[0], weight.shape[1] // 32)
-        ):
+        if weight.dtype != torch.float8_e4m3fn or shard.shape[1] % 32:
             raise ValueError(f"Invalid MXFP8 projection {name}")
-        if shard.shape[1] % 32:
-            raise ValueError(f"{name} splits an MXFP8 group")
-        # Expand only the local shard on the host. A3 lacks native E4M3 matmul.
+        scale = self.get_tensor(name + ".weight_scale_inv")
+        if scale.dtype != torch.uint8 or scale.shape != (weight.shape[0], weight.shape[1] // 32):
+            raise ValueError(f"Invalid MXFP8 scale for {name}")
         values = shard.cpu().float().unflatten(-1, (-1, 32))
-        factors = torch.exp2(scale.chunk(size, dim)[rank].cpu().float() - 127)
+        if dim is not None:
+            scale = self.shard_value(scale, name, dim, self.rank, self.size)
+        factors = torch.exp2(scale.cpu().float() - 127)
         return values.mul_(factors.unsqueeze(-1)).flatten(-2).bfloat16()
-
-
-@dataclass(frozen=True)
-class Glm54Layout:
-    prelude: int
-    loop: int
-    cycles: int
-    coda: int
-    window: int
-
-    @property
-    def loop_end(self) -> int:
-        return self.prelude + self.loop
-
-    @property
-    def extra_slots(self) -> int:
-        return (self.cycles - 1) * self.loop
 
 
 class Glm54Linear(nn.Module):
@@ -110,25 +102,23 @@ class Glm54Linear(nn.Module):
         self.device = device
         self.register_buffer("weight", None)
 
-    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int, dim: int | None = None) -> None:
-        weight = ckpt.projection(name) if dim is None else ckpt.projection(name, rank, size, dim)
-        self.weight = weight.to(self.device)
+    def load(self, loader: Glm54WeightLoader, name: str, dim: int | None = None) -> None:
+        self.weight = loader.projection(name, dim).to(self.device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.linear(x, self.weight)
 
-    def forward_partials(self, x: torch.Tensor, parts: int) -> torch.Tensor:
-        return torch.stack(
-            [
-                F.linear(value, weight)
-                for value, weight in zip(x.chunk(parts, dim=-1), self.weight.chunk(parts, dim=-1), strict=True)
-            ]
-        )
+    def forward_partials(self, x: torch.Tensor, part: int | None) -> torch.Tensor:
+        inputs = x.chunk(2, dim=-1)
+        weights = self.weight.chunk(2, dim=-1)
+        if part is not None:
+            return F.linear(inputs[part], weights[part])
+        return torch.stack([F.linear(value, weight) for value, weight in zip(inputs, weights, strict=True)])
 
 
 def _gather_paired_tp(value: torch.Tensor, dim: int, tp_size: int) -> torch.Tensor:
     pair = distributed.all_gather(value, dim=dim, world_size=2, group_name="cp")
-    return distributed.all_gather(pair, dim=dim, world_size=tp_size, group_name="tp")
+    return distributed.tp_all_gather(pair, dim=dim, world_size=tp_size)
 
 
 def _sum_from_local_rank(partials: torch.Tensor, rank: int) -> torch.Tensor:
@@ -140,29 +130,27 @@ def _sum_from_local_rank(partials: torch.Tensor, rank: int) -> torch.Tensor:
 
 
 class Glm54MLP(nn.Module):
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, projection_parts: int, *, shared: bool = False) -> None:
         super().__init__()
         self.gate_up = Glm54Linear(device)
         self.down = Glm54Linear(device)
-        self.projection_parts = 1
-        self.return_partials = False
+        self.projection_parts = projection_parts
+        self.shared = shared
 
-    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int) -> None:
-        self.gate_up.weight = torch.cat(
-            [ckpt.projection(name + key, rank, size) for key in ("gate_proj", "up_proj")]
-        ).to(self.gate_up.device)
-        self.down.load(ckpt, name + "down_proj", rank, size, 1)
+    def load(self, loader: Glm54WeightLoader, name: str) -> None:
+        self.gate_up.weight = torch.cat([loader.projection(name + key, dim=0) for key in ("gate_proj", "up_proj")]).to(
+            self.gate_up.device
+        )
+        self.down.load(loader, name + "down_proj", dim=1)
 
     def forward(self, x: torch.Tensor, part: int | None = None) -> torch.Tensor:
         activated = torch_npu.npu_swiglu(self.gate_up(x), dim=-1)
         if self.projection_parts == 1:
             return self.down(activated)
-        partials = self.down.forward_partials(activated, self.projection_parts)
+        partials = self.down.forward_partials(activated, part)
         if part is not None:
-            return partials[part]
-        if self.return_partials:
-            return partials.flatten(0, 1)
-        return partials.float().sum(dim=0)
+            return partials
+        return partials.float().sum(dim=0) if self.shared else partials.flatten(0, 1)
 
 
 def _grouped_mm(x: torch.Tensor, weight: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
@@ -178,49 +166,52 @@ def _grouped_mm(x: torch.Tensor, weight: torch.Tensor, groups: torch.Tensor) -> 
 
 
 class Glm54MoE(nn.Module):
-    def __init__(self, cfg: dict, device: torch.device, rank: int, size: int) -> None:
+    def __init__(self, model_config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
         self.device = device
-        self.experts = cfg["n_routed_experts"]
-        self.ep_size = cfg.get("ep_size", 1)
-        self.local = self.experts // (self.ep_size if self.ep_size > 1 else size)
-        self.ep_rank = cfg.get("ep_rank", 0)
-        self.cross_dp_ep = cfg.get("cross_dp_ep", False)
-        self.token_owner_rank = rank if self.cross_dp_ep else self.ep_rank
-        self.local_ep_comm_name = cfg.get("local_ep_comm_name")
-        self.start = (self.ep_rank if self.ep_size > 1 else rank) * self.local
-        self.topk = cfg["num_experts_per_tok"]
-        self.routed_scale = cfg["routed_scaling_factor"]
-        self.shared = Glm54MLP(device)
-        self.shared_ep_across_tp_groups = cfg.get("prefill_cp", False) or cfg.get("reference_tp8", False)
-        self.owner_count = (
-            cfg.get("local_tp_size", size) if self.cross_dp_ep or self.shared_ep_across_tp_groups else self.ep_size
-        )
-        self.owner_routing = cfg.get("owner_routing", False)
-        self.shared.projection_parts = cfg.get("tp_projection_parts", 1)
-        self._shared_stream = (
-            shared_expert_stream(device)
-            if cfg.get("shared_expert_overlap", False) and device.type == "npu" and self.ep_size > 1
-            else None
-        )
+        self.experts = model_config["n_routed_experts"]
+        self.ep_size = parallel_config["ep_size"]
+        self.cross_dp_ep = parallel_config["cross_dp_ep"]
+        self.local = self.experts // (self.ep_size if self.ep_size > 1 else parallel_config["tp_size"])
+        self.start = (parallel_config["ep_rank"] if self.ep_size > 1 else parallel_config["tp_rank"]) * self.local
+        self.topk = model_config["num_experts_per_tok"]
+        self.routed_scale = model_config["routed_scaling_factor"]
+        self.shared = Glm54MLP(device, parallel_config["tp_projection_parts"], shared=True)
+        if self.ep_size > 1:
+            owner = parallel_config["tp_rank"] if self.cross_dp_ep else parallel_config["ep_rank"]
+            owners = parallel_config["tp_size"]
+            self.owns_tokens = owner < owners
+            self.owned_tokens = slice(owner, None, owners) if self.owns_tokens else slice(0, 0, owners)
+            self.ep_args = {
+                "group_ep": parallel_config["group_ep"],
+                "ep_world_size": self.ep_size,
+                "ep_rank_id": parallel_config["ep_rank"],
+                "moe_expert_num": self.experts,
+            }
+            self._shared_stream = shared_expert_stream(device)
+            hidden = model_config["hidden_size"]
+            window = int(os.environ.get("HCCL_BUFFSIZE", "200")) * 1024**2
+            bytes_per_token = ((2 * hidden + 512) * self.experts + 2 * hidden * self.topk) * 2
+            self.tokens_per_rank = min(256, max(1, 9 * window // (10 * bytes_per_token)))
         for name in ("gate", "correction", "w13", "w2"):
             self.register_buffer(name, None)
 
-    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int) -> None:
-        self.gate = ckpt.get(name + "gate.weight").to(self.device, torch.float32)
-        self.correction = ckpt.get(name + "gate.e_score_correction_bias").to(self.device, torch.float32)
-        shared_size = self.owner_count if self.shared_ep_across_tp_groups else size
-        self.shared.load(ckpt, name + "shared_experts.", rank % shared_size, shared_size)
+    def load(self, loader: Glm54WeightLoader, name: str) -> None:
+        self.gate = loader.get_tensor(name + "gate.weight").to(self.device, torch.float32)
+        self.correction = loader.get_tensor(name + "gate.e_score_correction_bias").to(self.device, torch.float32)
+        self.shared.load(loader, name + "shared_experts.")
         for i in range(self.local):
             prefix = f"{name}experts.{self.start + i}."
-            gate = ckpt.projection(prefix + "gate_proj")
-            width, hidden = gate.shape
+            gate = loader.projection(prefix + "gate_proj")
+            intermediate_size, hidden = gate.shape
             if i == 0:
-                self.w13 = torch.empty((self.local, hidden, 2 * width), dtype=torch.bfloat16, device=self.device)
-                self.w2 = torch.empty((self.local, width, hidden), dtype=torch.bfloat16, device=self.device)
-            up = ckpt.projection(prefix + "up_proj")
+                self.w13 = torch.empty(
+                    (self.local, hidden, 2 * intermediate_size), dtype=torch.bfloat16, device=self.device
+                )
+                self.w2 = torch.empty((self.local, intermediate_size, hidden), dtype=torch.bfloat16, device=self.device)
+            up = loader.projection(prefix + "up_proj")
             self.w13[i].copy_(torch.cat((gate, up)).T.contiguous())
-            self.w2[i].copy_(ckpt.projection(prefix + "down_proj").T.contiguous())
+            self.w2[i].copy_(loader.projection(prefix + "down_proj").T.contiguous())
 
     def _experts_forward(self, expanded: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
         gate_up = _grouped_mm(expanded, self.w13, groups)
@@ -230,55 +221,48 @@ class Glm54MoE(nn.Module):
         self,
         x: torch.Tensor,
         routing: tuple[torch.Tensor, torch.Tensor] | None,
-        active_rows: int | None = None,
-        owner_lane: int | None = None,
+        active_tokens: int | None,
+        graph_slots: torch.Tensor | None,
+        owned_tokens: slice,
     ) -> torch.Tensor:
-        # TP has replicated rows. Dispatch each token once and let the layer's
-        # existing FP32 TP reduction combine the returned rows and shared experts.
-        owner_count = self.owner_count if owner_lane is None else self.ep_size
-        if owner_lane is not None:
-            owned_rows = slice(owner_lane, None, owner_count)
-        elif self.shared_ep_across_tp_groups:
-            owned_rows = slice(self.ep_rank, None, owner_count) if self.ep_rank < owner_count else slice(0, 0)
-        else:
-            owned_rows = slice(self.token_owner_rank, None, owner_count)
-        source = x[owned_rows]
-        rows = source.shape[0]
+        owner_count = owned_tokens.step
+        source = x[owned_tokens]
+        token_count = source.shape[0]
         capacity = (x.shape[0] + owner_count - 1) // owner_count
-        padding = capacity - rows
-        source = F.pad(source, (0, 0, 0, padding)).contiguous()
+        padding = capacity - token_count
+        if padding:
+            source = F.pad(source, (0, 0, 0, padding))
+        source = source.contiguous()
         if routing is None:
-            indices, weights = self._route(source)
-            expert_ids = indices.to(torch.int32).contiguous()
-            expert_scales = weights.contiguous()
+            indices, expert_scales = self._route(source)
+            expert_ids = indices.to(torch.int32)
         else:
             indices, weights = routing
-            expert_ids = F.pad(indices[owned_rows].to(torch.int32), (0, 0, 0, padding)).contiguous()
-            expert_scales = F.pad(weights[owned_rows], (0, 0, 0, padding)).contiguous()
-        owned = torch.arange(capacity, device=x.device) < rows
-        if active_rows is not None:
-            owned = torch.arange(capacity, device=x.device) * self.owner_count + self.token_owner_rank < active_rows
-        if self.cross_dp_ep and getattr(get_forward_context().metadata, "dsa_graph_mode", False):
-            # The same captured graph serves live and idle DP shards. Real
-            # cache slots are outside reserved page zero; graph padding is -1.
-            graph_slots = get_forward_context().metadata.slot_mapping[owned_rows]
-            owned = owned & F.pad(graph_slots > 0, (0, padding))
-        comm_name = self.local_ep_comm_name or distributed.moe_ep_hccl_info(x.device)[0]
-        if not comm_name:
-            raise RuntimeError("GLM-5.4 EP requires a native HCCL communicator")
-        args = dict(
-            group_ep=comm_name, ep_world_size=self.ep_size, ep_rank_id=self.ep_rank, moe_expert_num=self.experts
-        )
+            expert_ids = indices[owned_tokens].to(torch.int32)
+            expert_scales = weights[owned_tokens]
+            if padding:
+                expert_ids = F.pad(expert_ids, (0, 0, 0, padding))
+                expert_scales = F.pad(expert_scales, (0, 0, 0, padding))
+        if graph_slots is not None:
+            owned = graph_slots[owned_tokens] > 0
+            if padding:
+                owned = F.pad(owned, (0, padding))
+        else:
+            live_count = token_count
+            if active_tokens is not None:
+                live_count = len(range(min(active_tokens, x.shape[0]))[owned_tokens])
+            owned = torch.arange(capacity, device=x.device) < live_count
+        expert_ids = expert_ids.contiguous()
+        expert_scales = expert_scales.contiguous()
         expanded, _, assist, counts, ep_counts, tp_counts, _ = torch_npu.npu_moe_distribute_dispatch_v2(
             x=source,
             expert_ids=expert_ids,
             x_active_mask=owned,
             expert_token_nums_type=1,
-            **args,
+            **self.ep_args,
         )
         groups = counts.to(torch.int64).cumsum(dim=0)
         if in_acl_graph():
-            # Dispatch supplies fixed capacity and device-resident expert counts.
             # Assign unused rows to the final group, as zero inputs, so both
             # grouped matmuls cover the complete buffer on each replay.
             live = torch.arange(expanded.shape[0], device=x.device) < groups[-1]
@@ -286,10 +270,10 @@ class Glm54MoE(nn.Module):
             graph_groups = torch.cat((groups[:-1], torch.full_like(groups[-1:], expanded.shape[0])))
             returned = self._experts_forward(expanded, graph_groups).masked_fill(~live[:, None], 0)
         else:
-            valid_rows = int(groups[-1].item())
+            valid_tokens = int(groups[-1].item())
             returned = torch.zeros_like(expanded)
-            if valid_rows:
-                returned[:valid_rows].copy_(self._experts_forward(expanded[:valid_rows], groups))
+            if valid_tokens:
+                returned[:valid_tokens].copy_(self._experts_forward(expanded[:valid_tokens], groups))
         combined = torch_npu.npu_moe_distribute_combine_v2(
             expand_x=returned,
             expert_ids=expert_ids,
@@ -298,86 +282,45 @@ class Glm54MoE(nn.Module):
             tp_send_counts=tp_counts,
             expert_scales=expert_scales,
             x_active_mask=owned,
-            **args,
+            **self.ep_args,
         )
         output = torch.zeros_like(x, dtype=torch.float32)
-        output[owned_rows].copy_(combined[:rows])
+        output[owned_tokens].copy_(combined[:token_count])
         return output
 
-    def _forward_ep(
-        self,
-        x: torch.Tensor,
-        routing: tuple[torch.Tensor, torch.Tensor] | None,
-        owner_lane: int | None = None,
-    ) -> torch.Tensor:
-        original_rows = x.shape[0]
-        active_rows = None
-        if self.cross_dp_ep and not getattr(get_forward_context().metadata, "dsa_graph_mode", False):
-            metadata = get_forward_context().metadata
+    def forward_ep(self, x: torch.Tensor, owner_lane: int | None = None) -> torch.Tensor:
+        token_count = x.shape[0]
+        active_tokens = None
+        padded_tokens = token_count
+        metadata = get_forward_context().metadata if self.cross_dp_ep else None
+        graph_slots = metadata.slot_mapping if metadata is not None and metadata.dsa_graph_mode else None
+        if metadata is not None and graph_slots is None:
             counts = metadata.dp_execution_token_counts
             if not counts:
                 raise ValueError("Cross-replica GLM-5.4 EP requires group-wide DP token counts")
-            active_rows = 0 if getattr(metadata, "is_dummy", False) else original_rows
-            padded_rows = max(max(counts), original_rows)
-            x = F.pad(x, (0, 0, 0, padded_rows - original_rows))
+            active_tokens = 0 if getattr(metadata, "is_dummy", False) else token_count
+            padded_tokens = max(counts)
+        routing = self._route(x) if token_count and not in_acl_graph() else None
+        if padded_tokens > token_count:
+            padding = (0, 0, 0, padded_tokens - token_count)
+            x = F.pad(x, padding)
             if routing is not None:
                 indices, weights = routing
-                routing = (
-                    F.pad(indices, (0, 0, 0, padded_rows - original_rows)),
-                    F.pad(weights, (0, 0, 0, padded_rows - original_rows)),
-                )
-        # Leave headroom for communication bookkeeping and alignment.
-        hidden = x.shape[-1]
-        bytes_per_token = ((2 * hidden + 512) * self.experts + 2 * hidden * self.topk) * 2
-        window_bytes = int(os.environ.get("HCCL_BUFFSIZE", "200")) * 1024**2
-        per_rank = min(256, max(1, 9 * window_bytes // (10 * bytes_per_token)))
-        owner_count = self.owner_count if owner_lane is None else self.ep_size
-        dispatch_rows = owner_count * per_rank
-        dispatch = self._dispatch_experts
-        if owner_lane is not None:
-            dispatch = partial(dispatch, owner_lane=owner_lane)
-        if x.shape[0] <= dispatch_rows:
-            return dispatch(x, routing, active_rows)[:original_rows]
+                routing = F.pad(indices, padding), F.pad(weights, padding)
+        owned_tokens = self.owned_tokens if owner_lane is None else slice(owner_lane, None, self.ep_size)
+        dispatch_tokens = owned_tokens.step * self.tokens_per_rank
+        if x.shape[0] <= dispatch_tokens:
+            output = self._dispatch_experts(x, routing, active_tokens, graph_slots, owned_tokens)
+            return output[:token_count] if padded_tokens > token_count else output
 
-        if self.cross_dp_ep:
-            outputs = []
-            for start in range(0, x.shape[0], dispatch_rows):
-                stop = start + dispatch_rows
-                routes = None if routing is None else (routing[0][start:stop], routing[1][start:stop])
-                outputs.append(dispatch(x[start:stop], routes, max(0, active_rows - start)))
-            return torch.cat(outputs)[:original_rows]
-
-        if routing is None:
-            return torch.cat([dispatch(hidden, None) for hidden in x.split(dispatch_rows)])
-        indices, weights = routing
-        return torch.cat(
-            [
-                dispatch(hidden, (experts, scales))
-                for hidden, experts, scales in zip(
-                    x.split(dispatch_rows), indices.split(dispatch_rows), weights.split(dispatch_rows), strict=True
-                )
-            ]
-        )
-
-    def forward_paired(self, x: torch.Tensor, lane: int, part: int) -> torch.Tensor:
-        routing = None if in_acl_graph() and self.owner_routing else self._route(x)
-        return self._forward_ep(x, routing, owner_lane=lane) + self.shared(x, part).float()
-
-    def _run_ep(self, x: torch.Tensor, routing: tuple[torch.Tensor, torch.Tensor] | None) -> torch.Tensor:
-        # The first TP group owns the shared expert and the inputs to routed experts.
-        if self.shared_ep_across_tp_groups and self.ep_rank >= self.owner_count:
-            return self._forward_ep(x, routing)
-        if self._shared_stream is None or not in_acl_graph():
-            return self._forward_ep(x, routing) + self.shared(x).float()
-        current = torch.npu.current_stream(x.device)
-        self._shared_stream.wait_stream(current)
-        x.record_stream(self._shared_stream)
-        with torch.npu.stream(self._shared_stream):
-            shared = self.shared(x)
-        routed = self._forward_ep(x, routing)
-        current.wait_stream(self._shared_stream)
-        shared.record_stream(current)
-        return routed + shared.float()
+        outputs = []
+        for start in range(0, x.shape[0], dispatch_tokens):
+            chunk = slice(start, start + dispatch_tokens)
+            routes = None if routing is None else (routing[0][chunk], routing[1][chunk])
+            live = None if active_tokens is None else active_tokens - start
+            slots = None if graph_slots is None else graph_slots[chunk]
+            outputs.append(self._dispatch_experts(x[chunk], routes, live, slots, owned_tokens))
+        return torch.cat(outputs)[:token_count]
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         scores = F.linear(x.float(), self.gate).sigmoid()
@@ -386,44 +329,55 @@ class Glm54MoE(nn.Module):
         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20) * self.routed_scale
         return indices, weights
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.ep_size > 1 and self.owner_routing and in_acl_graph():
-            return self._run_ep(x, None)
-        indices, weights = self._route(x)
+    def forward(self, x: torch.Tensor, owner_lane: int | None = None) -> torch.Tensor:
+        if owner_lane is not None:
+            part = owner_lane % self.shared.projection_parts
+            return self.forward_ep(x, owner_lane) + self.shared(x, part).float()
         if self.ep_size > 1:
-            return self._run_ep(x, (indices, weights))
-        local_ids = indices.flatten() - self.start
-        selected = torch.where((local_ids >= 0) & (local_ids < self.local))[0]
+            if not self.owns_tokens:
+                return self.forward_ep(x)
+            if not in_acl_graph():
+                return self.forward_ep(x) + self.shared(x).float()
+            current = torch.npu.current_stream(x.device)
+            self._shared_stream.wait_stream(current)
+            x.record_stream(self._shared_stream)
+            with torch.npu.stream(self._shared_stream):
+                shared = self.shared(x)
+            routed = self.forward_ep(x)
+            current.wait_stream(self._shared_stream)
+            shared.record_stream(current)
+            return routed + shared.float()
+        if x.shape[0] == 0:
+            return x.float()
+        indices, weights = self._route(x)
         shared = self.shared(x).float()
-        if selected.numel() == 0:
-            return shared
-
-        # Pack only the routes owned by this rank. Decode can leave a rank
-        # with zero local routes; unpermute over a padded grouped-matmul output
-        # can read unwritten rows even when their routing weights are zero.
-        experts = local_ids.index_select(0, selected)
-        experts, order = experts.sort()
-        selected = selected.index_select(0, order)
-        token_rows = selected // self.topk
+        if self.local == self.experts:
+            experts, route_indices = indices.flatten().sort()
+        else:
+            local_ids = indices.flatten() - self.start
+            route_indices = torch.where((local_ids >= 0) & (local_ids < self.local))[0]
+            if route_indices.numel() == 0:
+                return shared
+            experts, order = local_ids.index_select(0, route_indices).sort()
+            route_indices = route_indices.index_select(0, order)
+        token_indices = route_indices // self.topk
         groups = torch.searchsorted(experts, torch.arange(1, self.local + 1, device=x.device))
-        expanded = x.index_select(0, token_rows)
+        expanded = x.index_select(0, token_indices)
         result = self._experts_forward(expanded, groups)
-        route_weights = weights.flatten().index_select(0, selected)
-        # Each selected route has a unique token/top-k slot. Write each
-        # contribution once, then sum in slot order. Keep FP32 through TP reduction.
+        route_weights = weights.flatten().index_select(0, route_indices)
         routed = x.new_zeros((x.shape[0] * self.topk, x.shape[1]), dtype=torch.float32)
-        routed.index_copy_(0, selected, result.float() * route_weights[:, None])
+        routed.index_copy_(0, route_indices, result.float() * route_weights[:, None])
         return routed.view(x.shape[0], self.topk, x.shape[1]).sum(dim=1) + shared
 
 
 @dataclass(frozen=True)
-class RequestRows:
+class RequestSpan:
     start: int
-    stop: int
-    slots: torch.Tensor | None
+    slots: torch.Tensor
     causal_ends: torch.Tensor
     window_indices: torch.Tensor
-    block_table: torch.Tensor
+    index_slots: torch.Tensor
+    positions: torch.Tensor
     prefill: bool
 
 
@@ -442,188 +396,129 @@ class ShardedKvBatch:
     pages: torch.Tensor
     compact_table: torch.Tensor
     index_table: torch.Tensor
-    write_rows: torch.Tensor
+    write_indices: torch.Tensor | None
     write_slots: torch.Tensor
-    local_rows: torch.Tensor | None
-    local_slots: torch.Tensor | None
+    index_slots: torch.Tensor
+    local_writes: tuple[torch.Tensor, torch.Tensor] | None
     current_kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
-    graph_index_slots: torch.Tensor | None = None
 
     @classmethod
-    def build(
-        cls, metadata: AttentionMetadata, layout: KVShardLayout, *, preserve_local_kv: bool = False
+    def build_eager(
+        cls, metadata: AttentionMetadata, layout: KVShardLayout, *, preserve_local_kv: bool
     ) -> ShardedKvBatch:
-        if in_acl_graph():
-            return cls._build_graph(metadata, layout, preserve_local_kv=preserve_local_kv)
         table = _block_table(metadata)
-        # Verify can repeat a sequence's page list per query. Fetch each page
-        # once and keep the inverse mapping for each query's logical table.
         pages, compact = torch.unique(table.clamp_min(0).long(), sorted=True, return_inverse=True)
         slots = metadata.slot_mapping.flatten().long()
         write_slots = layout.localize_slots(slots)
-        owned = write_slots >= 0
-        local_rows = local_slots = None
+        owned = (write_slots >= 0).nonzero().flatten()
+        local_writes = None
         if preserve_local_kv:
             # MTP can direct a placeholder write to reserved block zero.
-            local_rows = (slots >= layout.logical_block_size).nonzero().flatten()
-            live_slots = slots.index_select(0, local_rows)
+            local_indices = (slots >= layout.logical_block_size).nonzero().flatten()
+            live_slots = slots.index_select(0, local_indices)
             compact_pages = torch.searchsorted(pages, live_slots // layout.logical_block_size)
             local_slots = compact_pages * layout.logical_block_size + live_slots % layout.logical_block_size
+            local_writes = local_indices, local_slots
         return cls(
             layout,
             pages,
             compact,
-            layout.expand_indexer_block_table(table),
-            owned.nonzero().flatten(),
-            write_slots[owned],
-            local_rows,
-            local_slots,
+            table,
+            owned,
+            write_slots.index_select(0, owned),
+            slots,
+            local_writes,
         )
 
     @classmethod
-    def _build_graph(
+    def build_graph(
         cls, metadata: AttentionMetadata, layout: KVShardLayout, *, preserve_local_kv: bool
     ) -> ShardedKvBatch:
         table = _block_table(metadata)
         slots = metadata.slot_mapping.flatten().long()
-        rows = torch.arange(slots.numel(), device=slots.device)
-        padding = rows % layout.physical_block_size
-        live = slots >= layout.logical_block_size
+        slot_indices = torch.arange(slots.numel(), device=slots.device)
+        padding = slot_indices % layout.physical_block_size
+        block_size = layout.logical_block_size
+        live = slots >= block_size
         owned_slots = layout.localize_slots(slots)
-        write_slots = torch.where(live & (owned_slots >= 0), owned_slots, padding)
+        write_slots = torch.where(owned_slots >= layout.physical_block_size, owned_slots, padding)
         index_slots = torch.where(live, slots, padding)
         page_ids = torch.arange(table.numel(), dtype=table.dtype, device=table.device).view_as(table)
-        columns = torch.arange(table.shape[1], device=table.device)
-        lengths = metadata.kv_seq_lens
-        active = columns < (lengths[:, None] + layout.logical_block_size - 1) // layout.logical_block_size
-        page_table = torch.where(active, table.clamp_min(0), 0)
+        starts = torch.arange(0, table.shape[1] * block_size, block_size, device=table.device)
+        page_table = torch.where(starts < metadata.kv_seq_lens[:, None], table.clamp_min(0), 0)
         pages = page_table.flatten().long()
-        local_rows = local_slots = None
+        local_writes = None
         if preserve_local_kv:
             # Every verify row may read a current token from any other row
             # belonging to the same sequence. Find that page in each compact
             # row and direct masked writes to distinct temporary slots.
-            write_pages = slots // layout.logical_block_size
+            write_pages = slots // block_size
             matches = (page_table[:, :, None] == write_pages) & live
-            offsets = torch.where(matches, page_ids[:, :, None].long() * layout.logical_block_size, -1).amax(dim=1)
-            padding_base = table.numel() * layout.logical_block_size
-            copy_rows = rows.expand(table.shape[0], -1)
+            offsets = torch.where(matches, page_ids[:, :, None].long() * block_size, -1).amax(dim=1)
+            padding_base = table.numel() * block_size
+            copy_indices = slot_indices.expand(table.shape[0], -1)
             local_slots = torch.where(
                 offsets >= 0,
-                offsets + slots % layout.logical_block_size,
-                padding_base + torch.arange(copy_rows.numel(), device=slots.device).view_as(copy_rows),
+                offsets + slots % block_size,
+                padding_base + torch.arange(copy_indices.numel(), device=slots.device).view_as(copy_indices),
             ).flatten()
-            local_rows = copy_rows.reshape(-1)
+            local_writes = copy_indices.reshape(-1), local_slots
         return cls(
             layout,
             pages,
             layout.expand_indexer_block_table(page_ids),
             layout.expand_indexer_block_table(page_table),
-            rows,
+            None,
             write_slots,
-            local_rows,
-            local_slots,
-            graph_index_slots=index_slots,
+            index_slots,
+            local_writes,
         )
 
     def materialize(
-        self, bank: LayerCache, current: tuple[torch.Tensor, torch.Tensor] | None = None
+        self, bank: LayerCache, current: tuple[torch.Tensor, torch.Tensor] | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if bank.key is None or bank.value is None:
-            raise ValueError("GLM-5.4 requires both latent and rotary cache tensors")
-        # Like the PCP prefill backend, gather owner pages and interleave them
-        # in block-major order. Both Loop banks use these same page numbers.
         key = bank.key.index_select(0, self.pages)
         rotary = bank.value.index_select(0, self.pages)
-        width = self.layout.dcp_size
+        shard_count = self.layout.dcp_size
         values = torch.cat((key, rotary), dim=-1)
-        values = distributed.all_gather(values, dim=0, world_size=width, group_name="cp")
-        values = values.unflatten(0, (width, self.pages.numel())).transpose(0, 1).flatten(0, 1)
-        values = values.flatten(0, -2)
-        if current is not None and self.local_rows is not None and self.local_slots is not None:
+        values = distributed.all_gather(values, dim=0, world_size=shard_count, group_name="cp")
+        values = values.unflatten(0, (shard_count, self.pages.numel())).transpose(0, 1).flatten(0, -2)
+        if current is not None and self.local_writes is not None:
+            local_indices, local_slots = self.local_writes
             # TP4 paired lanes keep their own BF16 residuals. Reuse the exact
             # KV they just computed for this forward, even for peer-owned slots.
-            current_rows = torch.cat(current, dim=-1).index_select(0, self.local_rows)
-            if self.graph_index_slots is not None:
-                padding = (
-                    self.local_slots.numel() + self.layout.physical_block_size - 1
-                ) // self.layout.physical_block_size
+            current_kv = torch.cat(current, dim=-1).index_select(0, local_indices)
+            if self.write_indices is None:
+                padding = (local_slots.numel() + self.layout.physical_block_size - 1) // self.layout.physical_block_size
                 values = F.pad(values, (0, 0, 0, padding * self.layout.physical_block_size))
-            values.index_copy_(0, self.local_slots, current_rows)
+            values.index_copy_(0, local_slots, current_kv)
         latent, key_rope = values.split((key.shape[-1], rotary.shape[-1]), dim=-1)
-        if self.graph_index_slots is not None:
+        if self.write_indices is None:
             return latent.contiguous(), key_rope.contiguous()
         return latent, key_rope
 
 
-def _request_rows(
-    metadata: AttentionMetadata,
-    page_size: int,
-    window: int,
-    device: torch.device,
-    *,
-    device_lengths: bool = False,
-    sharded_kv: ShardedKvBatch | None = None,
-) -> list[RequestRows]:
-    if sharded_kv is None:
-        slot_table = index_table = _block_table(metadata)
-    else:
-        slot_table = sharded_kv.compact_table
-        index_table = sharded_kv.index_table
-        page_size = sharded_kv.layout.logical_block_size
-    lengths = metadata.kv_seq_lens_host_values
-    if device_lengths or not lengths:
-        lengths = metadata.kv_seq_lens.tolist()
-    offsets = metadata.q_cu_seq_lens_host_values
-    if not offsets:
-        offsets = metadata.q_cu_seq_lens.tolist()
-    if offsets[0] != 0:
-        offsets = [0, *offsets]
-    if len(lengths) == len(offsets) and lengths[0] == 0:
-        lengths = [end - start for start, end in zip(lengths[:-1], lengths[1:], strict=True)]
-    requests = []
-    for row, (start, end, length) in enumerate(zip(offsets[:-1], offsets[1:], lengths, strict=True)):
-        positions = torch.arange(length, dtype=torch.int32, device=device)
-        pages = slot_table[row].gather(0, (positions // page_size).long()).to(torch.int32)
-        slots = (pages * page_size + positions % page_size).long()
-        causal_ends = positions[length - (end - start) :] + 1
-        width = min(window, length)
-        window_indices = causal_ends[:, None] - width + torch.arange(width, device=device)
-        requests.append(
-            RequestRows(
-                start,
-                end,
-                slots,
-                causal_ends,
-                window_indices,
-                index_table[row : row + 1],
-                metadata.is_prefill or metadata.is_chunked_prefill,
-            )
-        )
-    return requests
-
-
-def _pcp_request_rows(requests: list[RequestRows], context: CpContext) -> list[RequestRows]:
+def pcp_request_spans(requests: list[RequestSpan], context: CpContext) -> list[RequestSpan]:
     segments = []
     offset = 0
+    parts = 2 * context.cp_size
+    owners = (context.cp_rank, parts - 1 - context.cp_rank)
     for request in requests:
-        length = request.stop - request.start
-        chunk = (length + 2 * context.cp_size - 1) // (2 * context.cp_size)
-        for i, owner in enumerate((context.cp_rank, 2 * context.cp_size - 1 - context.cp_rank)):
+        length = request.causal_ends.shape[0]
+        chunk = (length + parts - 1) // parts
+        for i, owner in enumerate(owners):
             start = owner * chunk
             stop = min(start + chunk, length)
             if start < stop:
-                local_start = offset + i * chunk
-                # The lightning indexer uses right-aligned causal masking.
-                # Give this segment its absolute prefix, ending with its last query.
-                assert request.slots is not None
-                prefix = request.slots.numel() - length
+                # Right-aligned causal masking needs the prefix through this segment.
+                prefix_end = request.slots.numel() - length + stop
                 segments.append(
                     replace(
                         request,
-                        start=local_start,
-                        stop=local_start + stop - start,
-                        slots=request.slots[: prefix + stop],
+                        start=offset + i * chunk,
+                        slots=request.slots[:prefix_end],
+                        positions=request.positions[:prefix_end],
+                        index_slots=request.index_slots[:prefix_end],
                         causal_ends=request.causal_ends[start:stop],
                         window_indices=request.window_indices[start:stop],
                     )
@@ -632,208 +527,102 @@ def _pcp_request_rows(requests: list[RequestRows], context: CpContext) -> list[R
     return segments
 
 
-def _graph_decode_rows(metadata: AttentionMetadata, page_size: int, window: int) -> list[RequestRows]:
-    table = metadata.block_table
-    lengths = metadata.kv_seq_lens[:, None]
-    width = min(window, table.shape[1] * page_size)
-    window_positions = (lengths - window).clamp_min(0) + torch.arange(width, device=table.device)
-    window_positions = torch.where(window_positions < lengths, window_positions, -1)
-    return [
-        RequestRows(row, row + 1, None, lengths[row], window_positions[row : row + 1], table[row : row + 1], False)
-        for row in range(table.shape[0])
-    ]
+@dataclass(frozen=True)
+class Glm54AttentionMetadata:
+    caches: list[LayerCache]
+    requests: list[RequestSpan] | PagedSparseDecode
+    slots: torch.Tensor
+    sharded_kv: ShardedKvBatch | None
+    pcp: CpContext | None
+    mtp_topk: torch.Tensor | None
+    cos: torch.Tensor
+    sin: torch.Tensor
 
-
-def _decode_requests(
-    metadata: AttentionMetadata,
-    page_size: int,
-    window: int,
-    device: torch.device,
-    *,
-    device_lengths: bool = False,
-    sharded_kv: ShardedKvBatch | None = None,
-) -> tuple[list[RequestRows], torch.Tensor]:
-    slots = metadata.slot_mapping.flatten().long()
-    if not in_acl_graph():
-        return _request_rows(
-            metadata, page_size, window, device, device_lengths=device_lengths, sharded_kv=sharded_kv
-        ), slots
-    if get_forward_context().acl_graph is not None:
-        logger.info(
-            "Capturing GLM-5.4 ACL decode graph with %d rows for %d KV banks",
-            slots.numel(),
-            len(get_forward_context().layer_caches),
-        )
-    logical_page_size = sharded_kv.layout.logical_block_size if sharded_kv is not None else page_size
-    requests = _graph_decode_rows(metadata, logical_page_size, window)
-    if sharded_kv is not None and sharded_kv.graph_index_slots is not None:
-        return requests, sharded_kv.graph_index_slots
-    # Negative slots belong to graph padding. Put them on reserved page zero.
-    padding_slots = torch.arange(slots.numel(), device=slots.device) % page_size
-    return requests, torch.where(slots >= 0, slots, padding_slots)
-
-
-def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    left, right = x[..., ::2], x[..., 1::2]
-    return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1)
-
-
-def _hadamard(x: torch.Tensor) -> torch.Tensor:
-    width = x.shape[-1]
-    values = x.float()
-    stride = 1
-    while stride < width:
-        left, right = values.reshape(*x.shape[:-1], -1, 2, stride).unbind(-2)
-        values = torch.stack((left + right, left - right), dim=-2).reshape_as(x)
-        stride *= 2
-    return (values * width**-0.5).to(x.dtype)
-
-
-def _ordered_topk(scores: torch.Tensor, causal_ends: torch.Tensor, k: int) -> torch.Tensor:
-    """Select causal keys by score, break ties by position, and emit in position order."""
-    width = scores.shape[-1]
-    k = min(k, width)
-    positions = torch.arange(width, device=scores.device, dtype=torch.int32)
-    valid = positions < causal_ends[:, None]
-    scores = scores.masked_fill(~valid, -torch.inf)
-    cutoff = scores.topk(k, dim=-1).values[:, -1:]
-    above = valid & (scores > cutoff)
-    tied = valid & (scores == cutoff)
-    remaining = k - above.sum(dim=-1, keepdim=True, dtype=torch.int32)
-    chosen = above | (tied & (tied.cumsum(dim=-1, dtype=torch.int32) <= remaining))
-    indices = torch.where(chosen, positions, width).topk(k, dim=-1, largest=False, sorted=True).values
-    return indices.masked_fill(indices == width, -1).long()
+    def rotate(self, x: torch.Tensor) -> torch.Tensor:
+        left, right = x[..., ::2], x[..., 1::2]
+        cos, sin = self.cos, self.sin
+        return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1)
 
 
 class Glm54Indexer(nn.Module):
-    def __init__(self, cfg: dict, device: torch.device, rope_dim: int) -> None:
+    def __init__(self, model: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.heads = cfg["index_n_heads"]
-        self.dim = cfg["index_head_dim"]
-        self.topk = cfg["index_topk"]
-        self.native_topk = cfg.get("native_topk", False)
-        self.ordered_topk = cfg.get("ordered_topk", False)
-        self.reuse_mtp_topk = cfg.get("reuse_mtp_topk", False)
-        self.rope_dim = rope_dim
+        self.heads = model["index_n_heads"]
+        self.dim = model["index_head_dim"]
+        self.register_buffer("hadamard", create_hadamard_matrix(self.dim, torch.float32, device), persistent=False)
+        self.topk = model["index_topk"]
+        self.rope_dim = model["qk_rope_head_dim"]
         self.query = Glm54Linear(device)
         self.key = Glm54Linear(device)
         self.norm = nn.LayerNorm(self.dim, eps=1e-6, device=device, dtype=torch.float32)
-        self.score = nn.Linear(cfg["hidden_size"], self.heads, bias=False, device=device, dtype=torch.float32)
+        self.score = nn.Linear(model["hidden_size"], self.heads, bias=False, device=device, dtype=torch.float32)
 
-    def load(self, ckpt: Glm54Checkpoint, name: str) -> None:
-        self.query.load(ckpt, name + "wq_b", 0, 1)
-        self.key.load(ckpt, name + "wk", 0, 1)
-        self.norm.weight.copy_(ckpt.get(name + "k_norm.weight"))
-        self.norm.bias.copy_(ckpt.get(name + "k_norm.bias"))
-        self.score.weight.copy_(ckpt.get(name + "weights_proj.weight"))
+    def load(self, loader: Glm54WeightLoader, name: str) -> None:
+        self.query.load(loader, name + "wq_b")
+        self.key.load(loader, name + "wk")
+        loader.load_tensor(self.norm.weight, name + "k_norm.weight")
+        loader.load_tensor(self.norm.bias, name + "k_norm.bias")
+        loader.load_tensor(self.score.weight, name + "weights_proj.weight")
 
-    def _rotate(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def _rotate(self, x: torch.Tensor, batch: Glm54AttentionMetadata) -> torch.Tensor:
         rot, plain = x.split((self.rope_dim, self.dim - self.rope_dim), dim=-1)
-        return _hadamard(torch.cat((_rope(rot, cos, sin), plain), dim=-1))
+        rotated = torch.cat((batch.rotate(rot), plain), dim=-1)
+        return ((rotated.float() @ self.hadamard) * self.dim**-0.5).to(x.dtype)
 
     def forward(
         self,
         x: torch.Tensor,
         q_c: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
         cache: torch.Tensor,
-        slots: torch.Tensor,
-        requests: list[RequestRows],
-        pcp: CpContext | None = None,
-        sharded_kv: ShardedKvBatch | None = None,
+        batch: Glm54AttentionMetadata,
     ) -> list[torch.Tensor]:
-        # Maintain the index cache even when the current request takes the short-context shortcut.
+        requests, pcp = batch.requests, batch.pcp
         key = self.key(x)
-        key = self._rotate(self.norm(key.float()).to(x.dtype).unsqueeze(1), cos, sin).squeeze(1)
+        key = self._rotate(self.norm(key.float()).to(x.dtype).unsqueeze(1), batch).squeeze(1)
         storage = cache.view(-1, self.dim)
         if pcp is not None:
             key = cp_merge_rows(key, pcp)
-        storage.index_copy_(0, slots, key)
-        reused = get_forward_context().layer_shared_cache.get("glm5_4_mtp_topk") if self.reuse_mtp_topk else None
-        if in_acl_graph():
-            metadata = get_forward_context().metadata
-            table = metadata.block_table if sharded_kv is None else sharded_kv.index_table
-            lengths = metadata.kv_seq_lens
-            width = min(self.topk, table.shape[1] * cache.shape[1])
-            positions = torch.arange(width, device=x.device)[None, :].expand(len(requests), -1)
-            if reused is not None:
-                positions = torch.where(lengths[:, None] > self.topk, reused[:, :width], positions)
-            elif self.native_topk and not self.ordered_topk and width == self.topk:
-                q = self._rotate(self.query(q_c).reshape(-1, self.heads, self.dim), cos, sin)
-                weights = self.score(x.float()) * self.heads**-0.5
-                # TND uses cumulative query lengths. Each verify lane is a
-                # separate one-token query with its own absolute KV length.
-                query_ends = torch.arange(1, len(requests) + 1, dtype=torch.int32, device=x.device)
-                indices = self._select_native(
-                    q.to(x.dtype).contiguous(), cache, weights.to(x.dtype).contiguous(), query_ends, lengths, table
-                )
-                positions = torch.where(lengths[:, None] > self.topk, indices, positions)
-            return [positions[row : row + 1] for row in range(len(requests))]
-        # Eager execution scores and selects indices in Torch.
-        use_scores = self.ordered_topk or any(
-            rows.slots is not None and rows.slots.numel() > self.topk for rows in requests
-        )
-        if use_scores and reused is None:
-            q = self._rotate(self.query(q_c).reshape(-1, self.heads, self.dim), cos, sin).float()
-            weights = self.score(x.float()) * self.heads**-0.5
+        storage.index_copy_(0, batch.slots, key)
+        reused = batch.mtp_topk
+        if isinstance(requests, PagedSparseDecode):
+            capacity = requests.index_table.shape[1] * cache.shape[1]
+            if requests.candidates is None:
+                requests.candidates = torch.arange(min(self.topk, capacity), device=x.device).expand(x.shape[0], -1)
+            if capacity <= self.topk:
+                return [requests.candidates]
+            lengths = requests.lengths
+            if reused is None:
+                q = self._rotate(self.query(q_c).reshape(-1, self.heads, self.dim), batch)
+                indices = requests.select(q, cache, self.score(x.float()), self.topk)
+            else:
+                indices = reused[:, : self.topk]
+            return [torch.where(lengths[:, None] > self.topk, indices, requests.candidates)]
+        if reused is None and any(request.slots.numel() > self.topk for request in requests):
+            q = self._rotate(self.query(q_c).reshape(-1, self.heads, self.dim), batch).float()
+            weights = self.score(x.float()) * q.shape[1] ** -0.5
 
         result = []
-        for rows in requests:
-            assert rows.slots is not None
-            positions = torch.arange(rows.slots.numel(), device=x.device)
-            if not self.ordered_topk and rows.slots.numel() <= self.topk:
-                result.append(positions.expand(rows.stop - rows.start, -1))
+        for request in requests:
+            positions = request.positions
+            if request.slots.numel() <= self.topk:
+                result.append(positions.expand(request.causal_ends.shape[0], -1))
                 continue
+            end = request.start + request.causal_ends.shape[0]
             if reused is not None:
-                result.append(reused[rows.start : rows.stop])
+                result.append(reused[request.start : end])
                 continue
-            index_slots = rows.slots
-            if sharded_kv is not None:
-                page_size = sharded_kv.layout.physical_block_size
-                pages = rows.block_table[0].gather(0, positions // page_size)
-                index_slots = (pages * page_size + positions % page_size).long()
-            keys = storage.index_select(0, index_slots).float().T
-            selected = []
-            for start in range(rows.start, rows.stop, 8):
-                stop = min(start + 8, rows.stop)
-                local = slice(start - rows.start, stop - rows.start)
+            keys = storage.index_select(0, request.index_slots).float().T
+            topk_chunks = []
+            for start in range(request.start, end, 8):
+                stop = min(start + 8, end)
+                local = slice(start - request.start, stop - request.start)
                 scores = ((q[start:stop] @ keys) * self.dim**-0.5).relu()
                 scores = (scores * weights[start:stop, :, None]).sum(dim=1)
-                causal_ends = rows.causal_ends[local]
-                if self.ordered_topk:
-                    selected.append(_ordered_topk(scores, causal_ends, self.topk))
-                else:
-                    scores.masked_fill_(positions[None, :] >= causal_ends[:, None], -torch.inf)
-                    selected.append(scores.topk(self.topk, dim=-1).indices)
-            result.append(torch.cat(selected))
+                causal_ends = request.causal_ends[local]
+                scores.masked_fill_(positions[None, :] >= causal_ends[:, None], -torch.inf)
+                topk_chunks.append(scores.topk(self.topk, dim=-1).indices)
+            result.append(topk_chunks[0] if len(topk_chunks) == 1 else torch.cat(topk_chunks))
         return result
-
-    def _select_native(
-        self,
-        q: torch.Tensor,
-        cache: torch.Tensor,
-        weights: torch.Tensor,
-        query_ends: torch.Tensor,
-        lengths: torch.Tensor,
-        block_table: torch.Tensor,
-    ) -> torch.Tensor:
-        indices = lightning_indexer(
-            q,
-            cache.reshape(*cache.shape[:2], 1, self.dim),
-            weights,
-            query_ends,
-            lengths,
-            block_table,
-            "TND",
-            "PA_BSND",
-            self.topk,
-            3,
-            2**63 - 1,
-            2**63 - 1,
-            False,
-        )
-        return indices.reshape(q.shape[0], self.topk).long()
 
 
 def _gather_bank(
@@ -849,431 +638,233 @@ def _gather_bank(
     return torch.cat((latent, rotary), dim=-1).reshape(*slots.shape, key.shape[-1] + rope.shape[-1])
 
 
-def _decode_bank(
-    query: torch.Tensor, keys: torch.Tensor, latent_dim: int, scale: float
-) -> tuple[torch.Tensor, torch.Tensor]:
-    query_latent, query_rope = query.split((latent_dim, query.shape[-1] - latent_dim), dim=-1)
-    key_latent, key_rope = keys.split((latent_dim, keys.shape[-1] - latent_dim), dim=-1)
-    output, lse = torch_npu.npu_fused_infer_attention_score_v2(
-        query_latent.unsqueeze(2).contiguous(),
-        key_latent.unsqueeze(1).contiguous(),
-        key_latent.unsqueeze(1).contiguous(),
-        query_rope=query_rope.unsqueeze(2).contiguous(),
-        key_rope=key_rope.unsqueeze(1).contiguous(),
-        num_query_heads=query.shape[1],
-        num_key_value_heads=1,
-        input_layout="BNSD",
-        softmax_scale=scale,
-        return_softmax_lse=True,
-    )
-    return output.squeeze(2), lse.squeeze(2)
-
-
-def _merge_banks(
-    prefix: torch.Tensor, prefix_lse: torch.Tensor, window: torch.Tensor, window_lse: torch.Tensor
-) -> torch.Tensor:
-    prefix_empty = torch.isneginf(prefix_lse)
-    window_empty = torch.isneginf(window_lse)
-    delta = (window_lse - prefix_lse).masked_fill(prefix_empty & window_empty, 0)
-    window_weight = torch.sigmoid(delta)
-    prefix = prefix.masked_fill(prefix_empty, 0)
-    window = window.masked_fill(window_empty, 0)
-    return (prefix.float() * (1 - window_weight) + window.float() * window_weight).to(prefix.dtype)
-
-
-def _decode_paged_banks(
-    q: torch.Tensor,
-    stored: tuple[torch.Tensor, torch.Tensor],
-    prefix: tuple[torch.Tensor, torch.Tensor],
-    requests: list[RequestRows],
-    topk: list[torch.Tensor],
-    later_cycle: bool,
-    latent_dim: int,
-    scale: float,
-    page_size: int,
-    block_table: torch.Tensor | None = None,
-) -> torch.Tensor:
-    context = get_forward_context()
-    table = context.metadata.block_table if block_table is None else block_table
-    lengths = context.metadata.kv_seq_lens.clamp_min(1)
-    query, rope = q.split((latent_dim, q.shape[-1] - latent_dim), dim=-1)
-    query, rope = query.contiguous(), rope.contiguous()
-    plans = context.layer_shared_cache
-    if _decode_paged_banks not in plans:
-        query_ends = torch.arange(1, table.shape[0] + 1, device=q.device, dtype=torch.int32)
-        window = torch.cat([rows.window_indices for rows in requests])
-        # An otherwise empty padding lane can read the reserved page.
-        padding = context.metadata.kv_seq_lens == 0
-        window[:, 0] = torch.where(padding, 0, window[:, 0])
-        plans[_decode_paged_banks] = lengths, query_ends, window.to(torch.int32).unsqueeze(1).contiguous()
-    lengths, query_ends, window_indices = plans[_decode_paged_banks]
-    index_key = (_decode_paged_banks, tuple(topk))
-    indices = plans.get(index_key)
-    if indices is None:
-        selected = torch.cat(topk)
-        indices = torch.where(selected < lengths[:, None], selected, -1).to(torch.int32).unsqueeze(1)
-        plans[index_key] = indices
-
-    def attend(bank: tuple[torch.Tensor, torch.Tensor], selection: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        key, key_rope = (values.view(-1, page_size, 1, values.shape[-1]) for values in bank)
-        output, maximum, denominator = sparse_flash_attention_lse(
-            query,
-            key,
-            key,
-            selection,
-            table,
-            query_ends,
-            lengths,
-            rope,
-            key_rope,
-            scale,
-            1,
-            "TND",
-            "PA_BSND",
-            3,
-            return_softmax_lse=True,
-        )
-        lse = (maximum + denominator.log()).squeeze(0).unsqueeze(-1)
-        return output, lse
-
-    prefix_out, prefix_lse = attend(prefix, indices)
-    if not later_cycle:
-        return prefix_out
-    window_out, window_lse = attend(stored, window_indices)
-    return _merge_banks(prefix_out, prefix_lse, window_out, window_lse)
-
-
-def _attend(
-    q: torch.Tensor,
-    stored: tuple[torch.Tensor, torch.Tensor],
-    prefix: tuple[torch.Tensor, torch.Tensor],
-    requests: list[RequestRows],
-    topk: list[torch.Tensor],
-    later_cycle: bool,
-    latent_dim: int,
-    scale: float,
-    *,
-    page_size: int,
-    graph_block_table: torch.Tensor | None = None,
-) -> torch.Tensor:
-    output = []
-    if in_acl_graph():
-        return _decode_paged_banks(
-            q, stored, prefix, requests, topk, later_cycle, latent_dim, scale, page_size, graph_block_table
-        )
-    for rows, selected in zip(requests, topk, strict=True):
-        for start in range(0, rows.stop - rows.start, 8):
-            stop = min(start + 8, rows.stop - rows.start)
-            indices = selected[start:stop]
-            query = q[rows.start + start : rows.start + stop]
-            assert rows.slots is not None
-            valid = (indices >= 0) & (indices < rows.causal_ends[start:stop, None])
-            if not rows.prefill and rows.stop - rows.start == 1:
-                live_indices = indices[valid].unsqueeze(0)
-                if live_indices.numel():
-                    prefix_keys = _gather_bank(prefix, rows.slots, live_indices)
-                    prefix_out, prefix_lse = _decode_bank(query, prefix_keys, latent_dim, scale)
-                else:
-                    prefix_out = torch.zeros_like(query[..., :latent_dim])
-                    prefix_lse = query.new_full((*query.shape[:2], 1), -torch.inf, dtype=torch.float32)
-                if later_cycle:
-                    window_keys = _gather_bank(stored, rows.slots, rows.window_indices)
-                    window_out, window_lse = _decode_bank(query, window_keys, latent_dim, scale)
-                    prefix_out = _merge_banks(prefix_out, prefix_lse, window_out, window_lse)
-                output.append(prefix_out)
-                continue
-            keys = _gather_bank(prefix, rows.slots, indices)
-            if later_cycle:
-                window = rows.window_indices[start:stop]
-                window_keys = _gather_bank(stored, rows.slots, window)
-                keys = torch.cat((keys, window_keys), dim=1)
-                valid = torch.cat((valid, window >= 0), dim=1)
-            scores = torch.bmm(query.float(), keys.float().transpose(1, 2)) * scale
-            mask = ~valid[:, None, :]
-            prob = scores.masked_fill(mask, -torch.inf).softmax(dim=-1).masked_fill(mask, 0)
-            output.append(torch.bmm(prob, keys[..., :latent_dim].float()).to(q.dtype))
-    return torch.cat(output)
-
-
 class Glm54MlaAttention(Attention):
-    def __init__(self, cfg: dict, layer_id: int, device: torch.device, size: int) -> None:
-        self.index_topk = cfg["index_topk"]
-        self.projection_parts = cfg.get("tp_projection_parts", 1)
-        self.projection_part = cfg.get("cp_rank", 0)
-        self.heads = cfg["num_attention_heads"] // size
-        self.nope = cfg["qk_nope_head_dim"]
-        self.rope = cfg["qk_rope_head_dim"]
-        self.latent = cfg["kv_lora_rank"]
-        self.q_rank = cfg["q_lora_rank"]
-        self.v_dim = cfg["v_head_dim"]
+    def __init__(
+        self, model_config: dict[str, Any], parallel_config: dict[str, Any], layer_id: int, device: torch.device
+    ) -> None:
+        self.projection_parts = parallel_config["tp_projection_parts"]
+        self.projection_part = parallel_config["cp_rank"]
+        self.nope = model_config["qk_nope_head_dim"]
+        self.rope = model_config["qk_rope_head_dim"]
+        self.latent = model_config["kv_lora_rank"]
+        self.q_rank = model_config["q_lora_rank"]
+        self.v_dim = model_config["v_head_dim"]
         super().__init__(
-            num_heads=self.heads,
-            num_kv_heads=1,
-            head_dim=self.nope + self.rope,
-            scale=(self.nope + self.rope) ** -0.5,
-            sliding_window=0,
-            layer_id=layer_id,
+            model_config["num_attention_heads"] // parallel_config["tp_size"], 1, self.nope + self.rope, 0, layer_id
         )
         self.device = device
         self.qkv_a = Glm54Linear(device)
         self.q_b = Glm54Linear(device)
         self.out = Glm54Linear(device)
-        self.q_norm = nn.RMSNorm(self.q_rank, eps=cfg["rms_norm_eps"], device=device, dtype=torch.bfloat16)
-        self.kv_norm = nn.RMSNorm(self.latent, eps=cfg["rms_norm_eps"], device=device, dtype=torch.bfloat16)
-        self.indexer = Glm54Indexer(cfg, device, self.rope) if cfg["indexer_types"][layer_id] == "full" else None
+        self.q_norm = nn.RMSNorm(self.q_rank, eps=model_config["rms_norm_eps"], device=device, dtype=torch.bfloat16)
+        self.kv_norm = nn.RMSNorm(self.latent, eps=model_config["rms_norm_eps"], device=device, dtype=torch.bfloat16)
+        start = model_config["loop_prelude_layers"]
+        self.reuse_kv = start <= layer_id < start + model_config["loop_layers"] and model_config["loop_cycles"] > 1
+        self.indexer = Glm54Indexer(model_config, device) if model_config["indexer_types"][layer_id] == "full" else None
         self.register_buffer("w_uk", None)
         self.register_buffer("w_uv", None)
 
-    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int) -> None:
+    def _attend(
+        self,
+        q: torch.Tensor,
+        prefix: tuple[torch.Tensor, torch.Tensor],
+        window_bank: tuple[torch.Tensor, torch.Tensor] | None,
+        requests: list[RequestSpan] | PagedSparseDecode,
+        topk: list[torch.Tensor],
+    ) -> torch.Tensor:
+        if isinstance(requests, PagedSparseDecode):
+            return requests.attend(self, q, prefix, window_bank, topk[0])
+        output: list[torch.Tensor] = []
+        for request, topk_indices in zip(requests, topk, strict=True):
+            query_len = request.causal_ends.shape[0]
+            for start in range(0, query_len, 8):
+                stop = min(start + 8, query_len)
+                indices = topk_indices[start:stop]
+                query = q[request.start + start : request.start + stop]
+                valid = (indices >= 0) & (indices < request.causal_ends[start:stop, None])
+                if not request.prefill and query_len == 1:
+                    live_indices = indices[valid]
+                    if live_indices.numel():
+                        result = mla_decode_bank(query, prefix, request.slots[live_indices], self.scale)
+                    else:
+                        result = (
+                            torch.zeros_like(query[..., : self.latent]),
+                            query.new_full((*query.shape[:2], 1), -torch.inf, dtype=torch.float32),
+                        )
+                    if window_bank is not None:
+                        slots = request.slots[request.window_indices.flatten()]
+                        output.append(merge_mla_banks(result, mla_decode_bank(query, window_bank, slots, self.scale)))
+                    else:
+                        output.append(result[0])
+                    continue
+                keys = _gather_bank(prefix, request.slots, indices)
+                if window_bank is not None:
+                    window = request.window_indices[start:stop]
+                    window_keys = _gather_bank(window_bank, request.slots, window)
+                    keys = torch.cat((keys, window_keys), dim=1)
+                    valid = torch.cat((valid, window >= 0), dim=1)
+                keys = keys.float()
+                scores = torch.bmm(query.float(), keys.transpose(1, 2)).mul_(self.scale)
+                mask = ~valid[:, None, :]
+                prob = scores.masked_fill_(mask, -torch.inf).softmax(dim=-1).masked_fill_(mask, 0)
+                output.append(torch.bmm(prob, keys[..., : self.latent]).to(q.dtype))
+        return output[0] if len(output) == 1 else torch.cat(output)
+
+    def load(self, loader: Glm54WeightLoader, name: str) -> None:
         self.qkv_a.weight = torch.cat(
-            (ckpt.projection(name + "q_a_proj"), ckpt.projection(name + "kv_a_proj_with_mqa"))
+            (loader.projection(name + "q_a_proj"), loader.projection(name + "kv_a_proj_with_mqa"))
         ).to(self.device)
-        self.q_b.load(ckpt, name + "q_b_proj", rank, size, 0)
-        self.out.load(ckpt, name + "o_proj", rank, size, 1)
-        self.q_norm.weight.copy_(ckpt.get(name + "q_a_layernorm.weight"))
-        self.kv_norm.weight.copy_(ckpt.get(name + "kv_a_layernorm.weight"))
-        values = ckpt.projection(name + "kv_b_proj", rank, size).reshape(
-            self.heads, self.nope + self.v_dim, self.latent
+        self.q_b.load(loader, name + "q_b_proj", dim=0)
+        self.out.load(loader, name + "o_proj", dim=1)
+        loader.load_tensor(self.q_norm.weight, name + "q_a_layernorm.weight")
+        loader.load_tensor(self.kv_norm.weight, name + "kv_a_layernorm.weight")
+        values = loader.projection(name + "kv_b_proj", dim=0).reshape(
+            self.num_heads, self.nope + self.v_dim, self.latent
         )
         key, value = values.to(self.device).split((self.nope, self.v_dim), dim=1)
         self.w_uk = key.contiguous()
         self.w_uv = value.transpose(1, 2).contiguous()
         if self.indexer is not None:
-            self.indexer.load(ckpt, name + "indexer.")
+            self.indexer.load(loader, name + "indexer.")
 
     def forward(
         self,
         x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        slots: torch.Tensor,
-        cache: LayerCache,
-        source: LayerCache | None,
-        requests: list[RequestRows],
-        topk: list[torch.Tensor] | None,
-        pcp: CpContext | None = None,
-        sharded_kv: ShardedKvBatch | None = None,
+        batch: Glm54AttentionMetadata,
+        slot: int,
+        topk: list[torch.Tensor],
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        query, kv = self.qkv_a(x).split((self.q_rank, self.latent + self.rope), dim=-1)
+        pcp, sharded_kv = batch.pcp, batch.sharded_kv
+        cache = batch.caches[slot]
+        source = batch.caches[self.layer_id] if self.reuse_kv and slot != self.layer_id else None
+        indexer = self.indexer if source is None else None
+        query, k_c, k_rope = self.qkv_a(x).split((self.q_rank, self.latent, self.rope), dim=-1)
         q_c = self.q_norm(query)
-        q = self.q_b(q_c).view(-1, self.heads, self.nope + self.rope)
+        q = self.q_b(q_c).unflatten(-1, (self.num_heads, -1))
         q_nope, q_rope = q.split((self.nope, self.rope), dim=-1)
-        q_rope = _rope(q_rope, cos, sin)
-        k_c, k_rope = kv.split((self.latent, self.rope), dim=-1)
-        if cache.key is None or cache.value is None:
-            raise ValueError("GLM-5.4 requires separate MLA latent and rotary caches")
+        q_rope = batch.rotate(q_rope)
         latent = self.kv_norm(k_c)
-        rotary = _rope(k_rope[:, None], cos, sin).squeeze(1)
+        rotary = batch.rotate(k_rope[:, None]).squeeze(1)
         if pcp is not None:
-            # Both Loop cycles write their own KV bank. Exchange only the
-            # current chunk, then keep the complete cache for later chunks/decode.
             latent, rotary = cp_merge_rows(torch.cat((latent, rotary), dim=-1), pcp).split(
                 (self.latent, self.rope), dim=-1
             )
         current_kv = (latent, rotary)
-        if sharded_kv is not None:
-            # Non-owner and padding rows do not write into another owner's page.
-            write_slots = sharded_kv.write_slots
-            latent = latent.index_select(0, sharded_kv.write_rows)
-            rotary = rotary.index_select(0, sharded_kv.write_rows)
-        else:
-            write_slots = slots
-        cache.key.view(-1, self.latent).index_copy_(0, write_slots, latent)
-        cache.value.view(-1, self.rope).index_copy_(0, write_slots, rotary)
-        if source is None and self.indexer is not None:
-            if cache.index is None:
-                raise ValueError("GLM-5.4 full indexer requires an index cache")
-            topk = self.indexer(x, q_c, cos, sin, cache.index, slots, requests, pcp, sharded_kv)
-        if topk is None:
-            raise ValueError("GLM-5.4 attention requires indices from its full indexer")
+        write_slots = batch.slots if sharded_kv is None else sharded_kv.write_slots
+        if sharded_kv is not None and sharded_kv.write_indices is not None:
+            latent = latent.index_select(0, sharded_kv.write_indices)
+            rotary = rotary.index_select(0, sharded_kv.write_indices)
+        latent_cache = cache.key.view(-1, self.latent)
+        rotary_cache = cache.value.view(-1, self.rope)
+        latent_cache.index_copy_(0, write_slots, latent)
+        rotary_cache.index_copy_(0, write_slots, rotary)
+        if indexer is not None:
+            topk = indexer(x, q_c, cache.index, batch)
 
-        stored = (
-            (cache.key.view(-1, self.latent), cache.value.view(-1, self.rope))
-            if sharded_kv is None
-            else sharded_kv.materialize(cache, current_kv)
-        )
+        stored = (latent_cache, rotary_cache) if sharded_kv is None else sharded_kv.materialize(cache, current_kv)
         q_latent = torch.bmm(q_nope.transpose(0, 1).contiguous(), self.w_uk).transpose(0, 1)
         q = torch.cat((q_latent, q_rope), dim=-1)
-        prefix = stored
+        prefix, window_bank = stored, None
         if source is not None:
-            if source.key is None or source.value is None:
-                raise ValueError("GLM-5.4 cycle-zero KV cache is missing")
+            window_bank = stored
             prefix = (
                 (source.key.view(-1, self.latent), source.value.view(-1, self.rope))
                 if sharded_kv is None
-                else sharded_kv.materialize(source, sharded_kv.current_kv.get(id(source)))
+                else sharded_kv.materialize(source, sharded_kv.current_kv.get(self.layer_id))
             )
-        if sharded_kv is not None and sharded_kv.local_slots is not None:
-            sharded_kv.current_kv[id(cache)] = current_kv
-        attended = _attend(
-            q,
-            stored,
-            prefix,
-            requests,
-            topk,
-            source is not None,
-            self.latent,
-            self.scale,
-            page_size=cache.key.shape[1],
-            graph_block_table=sharded_kv.compact_table if in_acl_graph() and sharded_kv is not None else None,
-        )
+        elif self.reuse_kv and sharded_kv is not None and sharded_kv.local_writes is not None:
+            sharded_kv.current_kv[self.layer_id] = current_kv
+        attended = self._attend(q, prefix, window_bank, batch.requests, topk)
         v = torch.bmm(attended.transpose(0, 1).contiguous(), self.w_uv).transpose(0, 1)
-        return self._project_rows(v, pcp), topk
-
-    def _project_rows(self, v: torch.Tensor, pcp: CpContext | None) -> torch.Tensor:
-        v = v.reshape(-1, self.heads * self.v_dim)
-        projected = (
-            self.out(v).unsqueeze(0)
-            if self.projection_parts == 1
-            else self.out.forward_partials(v, self.projection_parts)
-        )
-        if pcp is None and self.projection_parts > 1:
-            return projected[self.projection_part]
-        if pcp is not None and pcp.query_index.numel() != pcp.total_local:
+        v = v.reshape(-1, self.num_heads * self.v_dim)
+        if self.projection_parts == 1:
+            projected = self.out(v)
+            if pcp is None:
+                return projected, topk
+            projected = projected.unsqueeze(0)
+        elif pcp is None:
+            return self.out.forward_partials(v, self.projection_part), topk
+        else:
+            projected = self.out.forward_partials(v, None)
+        if pcp.query_index.numel() != pcp.total_local:
             projected = projected.new_zeros((projected.shape[0], pcp.total_local, projected.shape[-1])).index_copy_(
                 1, pcp.query_index, projected
             )
-        return projected.flatten(0, 1)
-
-
-def _tp_sum_in_rank_order(partial: torch.Tensor, size: int) -> torch.Tensor:
-    gathered = distributed.tp_all_gather(partial.float().contiguous(), dim=0, world_size=size)
-    ranks = gathered.reshape(size, *partial.shape).unbind(dim=0)
-    result = ranks[0]
-    for rank_partial in ranks[1:]:
-        result = result + rank_partial
-    return result
+        return projected, topk
 
 
 class Glm54DecoderLayer(nn.Module):
-    def __init__(self, cfg: dict, layer_id: int, device: torch.device, rank: int, size: int) -> None:
+    def __init__(
+        self, model_config: dict[str, Any], parallel_config: dict[str, Any], layer_id: int, device: torch.device
+    ) -> None:
         super().__init__()
-        self.size = size
-        self.prefill_cp = cfg.get("prefill_cp", False)
-        self.shared_ep_across_tp_groups = self.prefill_cp or cfg.get("reference_tp8", False)
-        self.local_tp_group = cfg.get("local_tp_group", "tp")
-        self.local_tp_size = cfg.get("local_tp_size", size)
-        self.owns_primary_ep_rows = self.shared_ep_across_tp_groups and cfg["ep_rank"] < self.local_tp_size
-        self.projection_parts = cfg.get("tp_projection_parts", 1)
-        self.fused_residual_norm = cfg.get("fused_residual_norm", False)
-        self.ordered_ffn_reduce = cfg.get("ordered_ffn_reduce", False)
-        self.attn = Glm54MlaAttention(cfg, layer_id, device, self.local_tp_size)
-        norm_args = dict(eps=cfg["rms_norm_eps"], device=device, dtype=torch.bfloat16)
-        self.input_norm = nn.RMSNorm(cfg["hidden_size"], **norm_args)
-        post_norm = RMSNorm if self.size > 1 else nn.RMSNorm
-        self.post_norm = post_norm(cfg["hidden_size"], **norm_args)
+        self.size = parallel_config["tp_size"]
+        self.prefill_cp = parallel_config["prefill_cp"]
+        self.projection_parts = parallel_config["tp_projection_parts"]
+        self.attn = Glm54MlaAttention(model_config, parallel_config, layer_id, device)
+        hidden = model_config["hidden_size"]
+        self.input_norm = nn.RMSNorm(hidden, eps=model_config["rms_norm_eps"], device=device, dtype=torch.bfloat16)
+        self.post_norm = nn.RMSNorm(hidden, eps=model_config["rms_norm_eps"], device=device, dtype=torch.bfloat16)
         self.mlp = (
-            Glm54MoE(cfg, device, rank, size) if cfg["mlp_layer_types"][layer_id] == "sparse" else Glm54MLP(device)
+            Glm54MoE(model_config, parallel_config, device)
+            if model_config["mlp_layer_types"][layer_id] == "sparse"
+            else Glm54MLP(device, self.projection_parts)
         )
-        if isinstance(self.mlp, Glm54MLP):
-            self.mlp.projection_parts = self.projection_parts
-            self.mlp.return_partials = self.projection_parts > 1
-        self.first_projection_rank = rank * self.projection_parts
-        self.projection_part = cfg.get("cp_rank", 0)
+        self.first_projection_rank = parallel_config["tp_rank"] * self.projection_parts
+        self.projection_part = parallel_config["cp_rank"]
 
-    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int) -> None:
-        self.input_norm.weight.copy_(ckpt.get(name + "input_layernorm.weight"))
-        self.post_norm.weight.copy_(ckpt.get(name + "post_attention_layernorm.weight"))
-        attention_size = self.local_tp_size
-        attention_rank = rank % attention_size
-        self.attn.load(ckpt, name + "self_attn.", attention_rank, attention_size)
-        if isinstance(self.mlp, Glm54MLP):
-            self.mlp.load(ckpt, name + "mlp.", attention_rank, attention_size)
-        else:
-            self.mlp.load(ckpt, name + "mlp.", rank, size)
+    def load(self, loader: Glm54WeightLoader, name: str) -> None:
+        loader.load_tensor(self.input_norm.weight, name + "input_layernorm.weight")
+        loader.load_tensor(self.post_norm.weight, name + "post_attention_layernorm.weight")
+        self.attn.load(loader, name + "self_attn.")
+        self.mlp.load(loader, name + "mlp.")
 
     def forward(
         self,
         x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        slots: torch.Tensor,
-        cache: LayerCache,
-        source: LayerCache | None,
-        requests: list[RequestRows],
-        topk: list[torch.Tensor] | None,
-        pcp: CpContext | None = None,
-        sharded_kv: ShardedKvBatch | None = None,
+        batch: Glm54AttentionMetadata,
+        slot: int,
+        topk: list[torch.Tensor],
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        attn, topk = self.attn(self.input_norm(x), cos, sin, slots, cache, source, requests, topk, pcp, sharded_kv)
-        projection_parts = getattr(self, "projection_parts", 1)
-        paired = pcp is None and projection_parts > 1
-        expected_rows = x.shape[0] if pcp is None else x.shape[0] * projection_parts
-        if attn.shape[0] != expected_rows:
-            raise ValueError(
-                f"GLM-5.4 attention returned {attn.shape[0]} rows, expected {expected_rows} "
-                f"(slots={slots.numel()}, prefill={requests[0].prefill if requests else None}, "
-                f"spans={[(rows.start, rows.stop) for rows in requests]})"
-            )
-        if getattr(self, "fused_residual_norm", False) and self.size > 1:
+        attn, indices = self.attn(self.input_norm(x), batch, slot, topk)
+        pcp = batch.pcp
+        paired = pcp is None and self.projection_parts > 1
+        if self.size > 1:
+            if pcp is None:
+                attn = attn.unsqueeze(0)
             if paired:
-                partials = _gather_paired_tp(attn, 0, self.local_tp_size)
-            elif self.shared_ep_across_tp_groups:
-                partials = distributed.all_gather(
-                    attn, dim=0, world_size=self.local_tp_size, group_name=self.local_tp_group
-                )
+                partials = _gather_paired_tp(attn, 0, self.size)
             else:
                 partials = distributed.tp_all_gather(attn, dim=0, world_size=self.size)
-            normalized, x = self.post_norm.forward_tp(partials, x)
+            normalized, x = kernels.fused_add_rms_norm(partials, x, self.post_norm.weight, self.post_norm.eps)
         else:
-            projection_parts = getattr(self, "projection_parts", 1)
-            if projection_parts > 1 and not paired:
-                attn = attn.reshape(projection_parts, *x.shape).float().sum(dim=0)
-            if paired:
-                partials = _gather_paired_tp(attn, 0, self.local_tp_size).reshape(-1, *x.shape)
-                attn = partials.float().sum(dim=0).to(x.dtype)
-            elif self.shared_ep_across_tp_groups:
-                distributed.all_reduce_(attn, self.local_tp_group)
-            elif self.size > 1:
-                distributed.tp_all_reduce(attn)
-            x = x + (attn.to(x.dtype) if projection_parts > 1 else attn)
+            x = x + attn
             normalized = self.post_norm(x)
-        replicated_moe = pcp is not None and isinstance(self.mlp, Glm54MoE)
-        # Keep expert token ownership and reduction identical to decode.
-        # Dense MLPs use the same local token shard as attention.
-        if replicated_moe:
-            normalized = cp_merge_rows(normalized, pcp)
         if paired:
             lane = self.first_projection_rank + self.projection_part
-            if isinstance(self.mlp, Glm54MLP):
-                ffn = self.mlp(normalized, self.projection_part)
-            else:
-                ffn = self.mlp.forward_paired(normalized, lane, self.projection_part)
-            partials = _gather_paired_tp(ffn, 0, self.local_tp_size).reshape(-1, *x.shape)
-            return x + _sum_from_local_rank(partials, lane).to(x.dtype), topk
+            ffn = self.mlp(normalized, self.projection_part if isinstance(self.mlp, Glm54MLP) else lane)
+            partials = _gather_paired_tp(ffn, 0, self.size).reshape(-1, *x.shape)
+            return x + _sum_from_local_rank(partials, lane).to(x.dtype), indices
+        moe = self.mlp if isinstance(self.mlp, Glm54MoE) else None
+        moe_cp = pcp if moe is not None else None
+        if moe_cp is not None:
+            normalized = cp_merge_rows(normalized, moe_cp)
         ffn = self.mlp(normalized)
-        if self.shared_ep_across_tp_groups and isinstance(self.mlp, Glm54MLP):
-            if self.projection_parts == 1:
-                distributed.all_reduce_(ffn, self.local_tp_group)
-            else:
-                # Match the rank-local BF16 reduce order of the eight-part mesh.
-                partials = distributed.all_gather(
-                    ffn, dim=0, world_size=self.local_tp_size, group_name=self.local_tp_group
-                ).reshape(-1, *x.shape)
-                ffn = _sum_from_local_rank(partials, self.first_projection_rank)
-        elif self.shared_ep_across_tp_groups:
-            if self.owns_primary_ep_rows:
-                distributed.all_reduce_(ffn, self.local_tp_group)
-            # Preserve each rank's FP32 reduction result through BF16 residual addition.
-            if self.prefill_cp:
-                # The second CP shard needs the matching TP lane's result.
-                # Use the same CP collective as the KV exchange.
-                ffn = distributed.all_gather(ffn, 0, 2, "cp")[: ffn.shape[0]]
-            else:
-                distributed.broadcast_(ffn, 0, "peer_tp")
-        elif self.size > 1:
-            if self.ordered_ffn_reduce:
-                ffn = _tp_sum_in_rank_order(ffn, self.size)
-            else:
+        if self.projection_parts > 1 and moe is None:
+            partials = distributed.tp_all_gather(ffn, dim=0, world_size=self.size).reshape(-1, *x.shape)
+            ffn = _sum_from_local_rank(partials, self.first_projection_rank)
+        elif self.prefill_cp and moe is not None:
+            if moe.owns_tokens:
                 distributed.tp_all_reduce(ffn)
-        if replicated_moe:
-            ffn = cp_shard_rows(ffn, pcp)
-        return x + ffn.to(x.dtype), topk
+            ffn = distributed.all_gather(ffn, 0, 2, "cp")[: ffn.shape[0]]
+        elif self.size > 1:
+            distributed.tp_all_reduce(ffn)
+        if moe_cp is not None:
+            ffn = cp_shard_rows(ffn, moe_cp)
+        return x + ffn.to(x.dtype), indices
 
 
-def _mrope_axes(sections: list[int], rotary_dim: int) -> list[int]:
-    if len(sections) != 3 or any(width <= 0 for width in sections) or sum(sections) * 2 != rotary_dim:
-        raise ValueError("GLM-5.4 mRoPE requires three positive sections covering the rotary dimensions")
+def _mrope_axes(sections: list[int]) -> list[int]:
     remaining = sections.copy()
     axes = []
     for pair in range(sum(sections)):
@@ -1285,65 +876,142 @@ def _mrope_axes(sections: list[int], rotary_dim: int) -> list[int]:
     return axes
 
 
-class Glm54Model(nn.Module):
-    restores_aux_hidden_under_cp = True
-    acl_graph_requires_host_kv_lengths = True
-    acl_graph_replica_local = True
+class Glm54Base(nn.Module):
+    layer_order: tuple[int, ...]
+    index_slots: tuple[int, ...]
+    inv_freq: torch.Tensor
 
-    def __init__(self, cfg: dict, device: torch.device, rank: int, size: int) -> None:
+    def __init__(self, model_config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.replica_local_dp = cfg["replica_local_dp"]
-        self.cross_dp_ep = cfg.get("cross_dp_ep", False)
-        self.acl_graph_replica_local = not self.cross_dp_ep
-        self.index_topk = cfg["index_topk"]
-        self.graph_native_topk = cfg.get("native_topk", False) and not cfg.get("ordered_topk", False)
-        self.layout = Glm54Layout(
-            *(cfg["loop_" + key] for key in ("prelude_layers", "layers", "cycles", "coda_layers", "swa_window"))
+        self.norm = nn.RMSNorm(
+            model_config["hidden_size"], eps=model_config["rms_norm_eps"], device=device, dtype=torch.bfloat16
         )
-        hidden = cfg["hidden_size"]
-        self.embed_tokens = HiddenParallelEmbedding(
-            cfg["vocab_size"], hidden // size, size, dtype=torch.bfloat16, device=device
-        )
-        self.layers = nn.ModuleList(
-            Glm54DecoderLayer(cfg, i, device, rank, size) for i in range(cfg["num_hidden_layers"])
-        )
-        self.kv_split_size = cfg["kv_split_size"]
-        self.acl_graph_sharded_kv = self.kv_split_size > 1
-        self.cp_rank = cfg["cp_rank"]
-        self.gates = nn.ModuleList(
-            nn.Linear(hidden, 1, device=device, dtype=torch.bfloat16) for _ in range(self.layout.cycles)
-        )
-        self.norm = nn.RMSNorm(hidden, eps=cfg["rms_norm_eps"], device=device, dtype=torch.bfloat16)
-        rope = cfg["qk_rope_head_dim"]
-        theta = cfg["rope_parameters"]["rope_theta"]
+        rope = model_config["qk_rope_head_dim"]
+        theta = model_config["rope_parameters"]["rope_theta"]
         self.register_buffer(
             "inv_freq", theta ** (-torch.arange(0, rope, 2, device=device, dtype=torch.float32) / rope)
         )
-        sections = cfg["rope_parameters"].get("mrope_section")
-        axes = torch.tensor(_mrope_axes(sections, rope), device=device) if sections is not None else None
-        self.register_buffer("mrope_axes", axes, persistent=False)
+        self.cross_dp_ep = parallel_config["cross_dp_ep"]
+        self.model_config = model_config
+        self.parallel_config = parallel_config
 
-    def can_execute_graph(self, input_ids: torch.Tensor, metadata: AttentionMetadata) -> bool:
-        lengths = metadata.kv_seq_lens_host_values
-        return (
-            not (
-                (getattr(metadata, "is_dummy", False) and not getattr(self, "cross_dp_ep", False))
-                or metadata.is_mixed
-                or metadata.is_prefill
-                or metadata.is_chunked_prefill
+    def validate_caches(self, caches: list[LayerCache]) -> None:
+        if len(caches) != len(self.layer_order):
+            raise ValueError("GLM-5.4 requires one KV bank per effective layer")
+        if any(cache.key is None or cache.value is None for cache in caches):
+            raise ValueError("GLM-5.4 requires separate MLA latent and rotary caches")
+        if any(caches[slot].index is None for slot in self.index_slots):
+            raise ValueError("GLM-5.4 full indexer requires an index cache")
+
+    def prepare_attention(
+        self,
+        context: ForwardContext,
+        rotary: torch.Tensor,
+        pcp: CpContext | None = None,
+        *,
+        mtp_topk: torch.Tensor | None = None,
+    ) -> Glm54AttentionMetadata:
+        metadata = context.metadata
+        caches = context.layer_caches
+        model_config, parallel_config = self.model_config, self.parallel_config
+        page_size = caches[0].key.shape[1]
+        window_size = model_config["loop_swa_window"]
+        graph = in_acl_graph()
+        spans = None if graph else host_request_spans(metadata)
+        if parallel_config["kv_split_size"] > 1:
+            build = ShardedKvBatch.build_graph if graph else ShardedKvBatch.build_eager
+            sharded_kv = build(
+                metadata,
+                KVShardLayout(page_size, parallel_config["kv_split_size"], parallel_config["cp_rank"]),
+                preserve_local_kv=pcp is None and parallel_config["tp_projection_parts"] > 1,
             )
-            and lengths is not None
-            and len(lengths) == input_ids.numel()
-            and all(length > 0 for length in lengths)
-            and (self.graph_native_topk or all(length <= self.index_topk for length in lengths))
+            slots = sharded_kv.index_slots
+            table, index_table = sharded_kv.compact_table, sharded_kv.index_table
+            if not graph:
+                page_size = sharded_kv.layout.logical_block_size
+        else:
+            sharded_kv = None
+            table = index_table = _block_table(metadata)
+            slots = metadata.slot_mapping.flatten().long()
+            if graph:
+                padding = torch.arange(slots.numel(), device=slots.device) % page_size
+                slots = torch.where(slots >= 0, slots, padding)
+        if spans is None:
+            requests: list[RequestSpan] | PagedSparseDecode = PagedSparseDecode(
+                table, page_size, metadata.kv_seq_lens.clamp_min(1), index_table, window_size
+            )
+        else:
+            prefill = metadata.is_prefill or metadata.is_chunked_prefill
+            requests = []
+            for request_index, ((start, end), length) in enumerate(spans):
+                positions = torch.arange(length, device=table.device)
+                page_ids = positions // page_size
+                within_page = positions % page_size
+                kv_slots = table[request_index].gather(0, page_ids).long() * page_size + within_page
+                index_slots = kv_slots
+                if sharded_kv is not None and length > model_config["index_topk"]:
+                    index_slots = index_table[request_index].gather(0, page_ids).long() * page_size + within_page
+                causal_ends = positions[length - (end - start) :].int() + 1
+                window_tokens = min(window_size, length)
+                window = causal_ends[:, None] - window_tokens + positions[:window_tokens]
+                requests.append(RequestSpan(start, kv_slots, causal_ends, window, index_slots, positions, prefill))
+            if pcp is not None:
+                requests = pcp_request_spans(requests, pcp)
+        angles = rotary.float() * self.inv_freq
+        cos = angles.cos().to(self.norm.weight.dtype).unsqueeze(1)
+        sin = angles.sin().to(self.norm.weight.dtype).unsqueeze(1)
+        return Glm54AttentionMetadata(caches, requests, slots, sharded_kv, pcp, mtp_topk, cos, sin)
+
+    def skip_dummy_compute(self, metadata: AttentionMetadata) -> bool:
+        return getattr(metadata, "is_dummy", False) and (
+            not getattr(metadata, "dsa_graph_mode", False)
+            if self.cross_dp_ep
+            else self.parallel_config["replica_local_dp"]
         )
 
-    def _rotary_positions(self, positions: torch.Tensor) -> torch.Tensor:
-        if positions.ndim == 1:
-            return positions.reshape(-1, 1)
-        if positions.ndim != 2 or positions.shape[0] != 3 or self.mrope_axes is None:
-            raise ValueError("GLM-5.4 expects 1D text positions or [3, tokens] mRoPE positions")
-        return positions.index_select(0, self.mrope_axes).transpose(0, 1)
+    def can_execute_graph(self, batch_size: int, metadata: AttentionMetadata) -> bool:
+        lengths = metadata.kv_seq_lens_host_values
+        return (
+            not metadata.is_mixed
+            and (self.cross_dp_ep or not getattr(metadata, "is_dummy", False))
+            and lengths is not None
+            and len(lengths) == batch_size
+            and all(length > 0 for length in lengths)
+        )
+
+
+class Glm54Model(Glm54Base):
+    mrope_axes: torch.Tensor | None
+
+    def __init__(self, model_config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+        super().__init__(model_config, parallel_config, device)
+        sections = model_config["rope_parameters"].get("mrope_section")
+        axes = torch.tensor(_mrope_axes(sections), device=device) if sections is not None else None
+        self.register_buffer("mrope_axes", axes, persistent=False)
+        start, count, cycles = (
+            model_config["loop_prelude_layers"],
+            model_config["loop_layers"],
+            model_config["loop_cycles"],
+        )
+        depth = model_config["num_hidden_layers"]
+        self.prelude = range(start)
+        self.loop = range(start, start + count)
+        self.layer_order = tuple(self.prelude) + tuple(self.loop) * cycles + tuple(range(self.loop.stop, depth))
+        self.postlude = range(start + count * cycles, len(self.layer_order))
+        self.index_slots = tuple(
+            slot
+            for slot in (*self.prelude, *self.loop, *self.postlude)
+            if model_config["indexer_types"][self.layer_order[slot]] == "full"
+        )
+        if not self.index_slots or self.index_slots[0] != 0:
+            raise ValueError("GLM-5.4 requires a full indexer in the first layer")
+        hidden = model_config["hidden_size"]
+        size = parallel_config["tp_size"]
+        self.embed_tokens = HiddenParallelEmbedding(
+            model_config["vocab_size"], hidden // size, size, dtype=torch.bfloat16, device=device
+        )
+        self.layers = nn.ModuleList(Glm54DecoderLayer(model_config, parallel_config, i, device) for i in range(depth))
+        self.gates = nn.ModuleList(nn.Linear(hidden, 1, device=device, dtype=torch.bfloat16) for _ in range(cycles))
 
     def forward(
         self,
@@ -1352,171 +1020,112 @@ class Glm54Model(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         context = get_forward_context()
-        if (
-            (self.replica_local_dp or getattr(self, "cross_dp_ep", False))
-            and getattr(context.metadata, "is_dummy", False)
-            and not (getattr(self, "cross_dp_ep", False) and getattr(context.metadata, "dsa_graph_mode", False))
-        ):
-            if getattr(self, "cross_dp_ep", False):
+        if self.skip_dummy_compute(context.metadata):
+            if self.cross_dp_ep:
                 hidden = self.norm.weight.new_empty((0, self.norm.weight.numel()))
-                layout = self.layout
-                order = (
-                    list(range(layout.prelude))
-                    + list(range(layout.prelude, layout.loop_end)) * layout.cycles
-                    + list(range(layout.loop_end, len(self.layers)))
-                )
-                for physical in order:
+                for physical in self.layer_order:
                     mlp = self.layers[physical].mlp
                     if isinstance(mlp, Glm54MoE):
-                        mlp._forward_ep(hidden, None)
+                        mlp.forward_ep(hidden)
             return self.norm.weight.new_zeros((input_ids.numel(), self.norm.weight.numel()))
-        caches = context.layer_caches
-        layout = self.layout
-        if len(caches) != len(self.layers) + layout.extra_slots:
-            raise ValueError("GLM-5.4 requires one KV bank per effective layer")
-        if caches[0].key is None:
-            raise ValueError("GLM-5.4 requires a paged MLA cache")
-        x = self.embed_tokens(input_ids.flatten()) if inputs_embeds is None else inputs_embeds
+        self.validate_caches(context.layer_caches)
+        if positions.ndim != 1 and (positions.ndim != 2 or positions.shape[0] != 3 or self.mrope_axes is None):
+            raise ValueError("GLM-5.4 expects 1D text positions or [3, tokens] mRoPE positions")
         pcp = context.cp_context
-        if pcp is not None and (getattr(context.metadata, "is_spec_verify", False) or x.shape[0] < 256):
-            # Short batches avoid per-layer cross-host collectives.
+        if pcp is not None and (getattr(context.metadata, "is_spec_verify", False) or positions.shape[-1] < 256):
             pcp = None
         if pcp is not None:
-            x = cp_shard_rows(x, pcp)
-            positions = cp_shard_positions(positions, pcp)
-            if not getattr(self, "_logged_pcp", False):
-                logger.info(
-                    "GLM-5.4 PCP sharded prefill: global_rows=%d, local_rows=%d",
-                    pcp.restore_index.numel(),
-                    pcp.total_local,
-                )
-                self._logged_pcp = True
-        angles = self._rotary_positions(positions).float() * self.inv_freq
-        cos, sin = angles.cos().to(x.dtype).unsqueeze(1), angles.sin().to(x.dtype).unsqueeze(1)
-        page_size = caches[0].key.shape[1]
-        sharded_kv = (
-            ShardedKvBatch.build(
-                context.metadata,
-                KVShardLayout(page_size, self.kv_split_size, self.cp_rank),
-                preserve_local_kv=pcp is None and self.layers[0].projection_parts > 1,
-            )
-            if self.kv_split_size > 1
-            else None
-        )
-        requests, slots = _decode_requests(context.metadata, page_size, layout.window, x.device, sharded_kv=sharded_kv)
+            positions = cp_shard_positions(positions, pcp) if positions.ndim == 1 else cp_shard_rows(positions.T, pcp).T
+        rotary = positions[:, None] if positions.ndim == 1 else positions.index_select(0, self.mrope_axes).T
+        batch = self.prepare_attention(context, rotary, pcp)
+        x = self.embed_tokens(input_ids.flatten()) if inputs_embeds is None else inputs_embeds
         if pcp is not None:
-            requests = _pcp_request_rows(requests, pcp)
+            x = cp_shard_rows(x, pcp)
 
-        def run(
-            value: torch.Tensor,
-            physical: int,
-            slot: int,
-            source: LayerCache | None,
-            indices: list[torch.Tensor] | None,
-        ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        def run(value: torch.Tensor, slot: int, indices: list[torch.Tensor]) -> tuple[torch.Tensor, list[torch.Tensor]]:
+            physical = self.layer_order[slot]
             wait_for_kv_layer(slot)
-            result = self.layers[physical](
-                value, cos, sin, slots, caches[slot], source, requests, indices, pcp, sharded_kv
-            )
-            if sharded_kv is not None and not (layout.prelude <= slot < layout.loop_end):
-                sharded_kv.current_kv.pop(id(caches[slot]), None)
-            # Both execution cycles write independent KV banks. The push
-            # worker waits on the logical bank, including every loop repeat.
+            result = self.layers[physical](value, batch, slot, indices)
             record_layer_event(slot)
             return result
 
-        topk = None
-        for physical in range(layout.prelude):
-            x, topk = run(x, physical, physical, None, topk)
+        topk: list[torch.Tensor] = []
+        for slot in self.prelude:
+            x, topk = run(x, slot, topk)
         cycle_zero_topk = []
         for cycle, gate in enumerate(self.gates):
             cycle_input = x
             beta = gate(F.rms_norm(cycle_input, (x.shape[-1],))).sigmoid()
-            for offset, physical in enumerate(range(layout.prelude, layout.loop_end)):
-                if cycle == 0:
-                    x, topk = run(x, physical, physical, None, topk)
+            if cycle == 0:
+                for slot in self.loop:
+                    x, topk = run(x, slot, topk)
                     cycle_zero_topk.append(topk)
-                else:
-                    slot = physical + cycle * layout.loop
-                    x, _ = run(x, physical, slot, caches[physical], cycle_zero_topk[offset])
+            else:
+                start = self.loop.start + cycle * len(self.loop)
+                for slot, indices in enumerate(cycle_zero_topk, start):
+                    x, _ = run(x, slot, indices)
             x = cycle_input + beta * (x - cycle_input)
-        for physical in range(layout.loop_end, len(self.layers)):
-            x, topk = run(x, physical, physical + layout.extra_slots, None, topk)
+        for slot in self.postlude:
+            x, topk = run(x, slot, topk)
         hidden = self.norm(x)
         return cp_merge_rows(hidden, pcp) if pcp is not None else hidden
 
 
-def _loop_config(config: dict) -> tuple[dict, torch.device, int, int]:
-    size = int(config["tp_size"])
-    rank = int(config["tp_rank"])
-    device = torch.device(config["device"])
-    root = json.loads((Path(config["model_path"]) / "config.json").read_text())
-    cfg = dict(root["text_config"])
-    cfg["ep_size"] = int(config.get("ep_size", 1))
-    cfg["ep_rank"] = int(config.get("ep_rank", 0))
-    dp_size = int(config.get("dp_size", 1))
-    cp_size = int(config.get("cp_size", 1))
-    cfg["prefill_cp"] = cp_size == 2
-    cfg["kv_split_size"] = int(config.get("kv_split_size", 1))
-    cfg["cp_rank"] = int(config.get("cp_rank", 0))
-    if cfg["kv_split_size"] > 1 and (not cfg["prefill_cp"] or cfg["kv_split_size"] != cp_size):
-        raise ValueError("GLM-5.4 KV sharding requires the KV split to match PCP2")
-    cfg["reference_tp8"] = device.type == "npu" and dp_size == cp_size == 1 and size == cfg["ep_size"] == 16
-    cfg["local_tp_size"] = size // 2 if cfg["reference_tp8"] else size
-    # Keep the BF16 rounding granularity of the validated eight-way TP path.
-    # With TP4 each lane accumulates two of those projection shards locally.
-    if cfg["prefill_cp"] and size == 4:
-        cfg["tp_projection_parts"] = 2
-    if cfg["prefill_cp"]:
-        if (
-            device.type != "npu"
-            or dp_size != 1
-            or size < 2
-            or cfg["ep_size"] != size * cp_size
-            or cfg["ep_rank"] != rank + size * cfg["cp_rank"]
-        ):
-            raise ValueError("GLM-5.4 PCP requires one EP group spanning both TP groups")
-        comm_name, ep_rank, ep_size = distributed.moe_ep_hccl_info(device)
-        if (ep_rank, ep_size) != (cfg["ep_rank"], cfg["ep_size"]):
-            raise ValueError("GLM-5.4 PCP requires matching Python EP rank ownership")
-        cfg["local_ep_comm_name"] = comm_name
-    elif cfg["reference_tp8"]:
-        if (
-            size != 16
-            or cfg["ep_size"] != size
-            or cfg["ep_rank"] != rank
-            or int(config.get("dp_size", 1)) != 1
-            or cp_size != 1
-            or device.type != "npu"
-        ):
-            raise ValueError("GLM-5.4 local TP8 requires NPU TP16/EP16 with DP1 and CP1")
-        cfg["local_tp_group"] = "local_tp"
-        distributed.init_tp_subgroups(device, cfg["local_tp_size"])
-    cfg["cross_dp_ep"] = dp_size > 1 and cfg["ep_size"] == dp_size * size
-    if cfg["ep_size"] not in (1, size, dp_size * size * cp_size):
-        raise ValueError("GLM-5.4 EP must cover one TP replica or all DP replicas")
-    if cfg["n_routed_experts"] % cfg["ep_size"]:
-        raise ValueError("GLM-5.4 experts must divide evenly across EP ranks")
-    if (
+def build_parallel_config(parallel: dict[str, Any], execution: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    size = int(parallel["tp_size"])
+    rank = int(parallel["tp_rank"])
+    if device.type != "npu" or (
         "910_93" not in torch.npu.get_device_name(device)
         and current_platform.get_ascend_soc_generation(resolve_ambiguous=True) != "a3"
     ):
         raise ValueError("GLM-5.4 requires Ascend A3")
-    quant = root.get("quantization_config")
-    cfg.update(
-        fused_residual_norm=True,
-        ordered_ffn_reduce=False,
-        native_topk=True,
-        ordered_topk=False,
-        shared_expert_overlap=True,
-        draft_graph=bool(config.get("enable_graph", False)),
-        owner_routing=True,
-        first_draft_prelaunch=(
-            dp_size == 1
-            and bool(config.get("enable_graph", False))
-            and bool(config.get("enable_schedule_overlap", False))
-        ),
-    )
+    dp_size = int(parallel.get("dp_size", 1))
+    cp_size = int(parallel.get("cp_size", 1))
+    kv_split_size = int(parallel.get("kv_split_size", 1))
+    if cp_size not in (1, 2) or parallel.get("layerwise_split_size", 1) != 1:
+        raise ValueError("GLM-5.4 requires CP1 or CP2 and a single layerwise split")
+    if kv_split_size not in (1, cp_size):
+        raise ValueError("GLM-5.4 KV sharding requires the KV split to match PCP2")
+    if dp_size > 1 and execution.get("enable_eplb"):
+        raise ValueError("GLM-5.4 DP does not support EPLB")
+    ep_size = int(parallel.get("ep_size", 1))
+    ep_rank = int(parallel.get("ep_rank", 0))
+    cp_rank = int(parallel.get("cp_rank", 0))
+    if not 0 <= rank < size or not 0 <= cp_rank < cp_size:
+        raise ValueError("GLM-5.4 requires valid TP and CP ranks")
+    if cp_size == 2:
+        if dp_size != 1 or size < 2 or ep_size != size * cp_size or ep_rank != rank + size * cp_rank:
+            raise ValueError("GLM-5.4 PCP requires one EP group spanning both TP groups")
+    elif ep_size not in (1, size, dp_size * size):
+        raise ValueError("GLM-5.4 EP must cover one TP replica or all DP replicas")
+    if execution.get("enable_graph") and size > 1 and ep_size == 1:
+        raise ValueError("GLM-5.4 tensor-parallel ACL Graph requires expert parallel dispatch")
+    cross_dp_ep = dp_size > 1 and ep_size == dp_size * size
+    local_ep = dp_size > 1 and not cross_dp_ep
+    return {
+        "tp_rank": rank,
+        "tp_size": size,
+        "cp_rank": cp_rank,
+        "prefill_cp": cp_size == 2,
+        "kv_split_size": kv_split_size,
+        "ep_size": ep_size,
+        "ep_rank": rank if local_ep and ep_size > 1 else ep_rank,
+        "cross_dp_ep": cross_dp_ep,
+        "replica_local_dp": local_ep,
+        "tp_projection_parts": 2 if cp_size == 2 and size == 4 else 1,
+    }
+
+
+def build_model_config(config: dict[str, Any], parallel: dict[str, Any]) -> dict[str, Any]:
+    if "text_config" not in config:
+        config = json.loads((Path(config["model_path"]) / "config.json").read_text())
+    cfg: dict[str, Any] = config["text_config"]
+    size = parallel["tp_size"]
+    ep_size = parallel["ep_size"]
+    experts = cfg["n_routed_experts"]
+    if experts <= 0 or experts % max(size, ep_size):
+        raise ValueError("GLM-5.4 requires a positive expert count divisible by the expert parallel size")
+    quant = config.get("quantization_config")
     if quant and (
         quant.get("quant_method"),
         quant.get("fmt"),
@@ -1529,38 +1138,12 @@ def _loop_config(config: dict) -> tuple[dict, torch.device, int, int]:
         [1, 32],
     ):
         raise ValueError("GLM-5.4 requires BF16 or [1,32] E4M3/UE8M0 MXFP8 weights")
-    if config.get("is_multimodal") and any(
-        config.get(key) for key in ("enable_graph", "enable_disagg_pd", "num_speculative_tokens")
+    hidden = cfg["hidden_size"]
+    if size > 1 and (hidden % 64 or not 128 <= hidden <= 8192):
+        raise ValueError("GLM-5.4 TP RMSNorm requires a multiple of 64 in [128, 8192]")
+    if any(cfg[key] % size for key in ("hidden_size", "vocab_size", "num_attention_heads")) or any(
+        cfg[key] % (64 * size) for key in ("intermediate_size", "moe_intermediate_size")
     ):
-        raise ValueError("GLM-5.4 multimodal requires eager execution without PD or speculation")
-    if config.get("enable_graph"):
-        if cfg["ep_size"] <= 1:
-            raise ValueError("GLM-5.4 ACL Graph requires expert parallel dispatch")
-    if cp_size not in (1, 2) or config.get("layerwise_split_size", 1) != 1:
-        raise ValueError("GLM-5.4 requires CP1 or CP2 and a single layerwise split")
-    cfg["replica_local_dp"] = dp_size > 1 and not cfg["cross_dp_ep"]
-    if dp_size > 1:
-        if config.get("enable_disagg_pd"):
-            raise ValueError("GLM-5.4 replica-local DP currently requires aggregated serving")
-        if config.get("enable_eplb"):
-            raise ValueError("GLM-5.4 replica-local DP does not support EPLB")
-        if cfg["ep_size"] > 1 and not cfg["cross_dp_ep"]:
-            # The runtime's MoE EP group can span DP replicas. Keep token
-            # ownership and expert weight sharding in the local TP rank order.
-            name, ep_rank, ep_size = distributed.moe_ep_hccl_info(device, group_name="tp")
-            if (ep_rank, ep_size) != (rank, size):
-                raise ValueError("GLM-5.4 local EP communicator does not match the TP layout")
-            cfg["local_ep_comm_name"] = name
-            cfg["ep_rank"] = ep_rank
-    if any(
-        cfg[key] % size
-        for key in (
-            "hidden_size",
-            "vocab_size",
-            "num_attention_heads",
-            "n_routed_experts",
-        )
-    ) or any(cfg[key] % (64 * size) for key in ("intermediate_size", "moe_intermediate_size")):
         raise ValueError("GLM-5.4 weights are incompatible with the requested tensor parallel size")
     if cfg["n_group"] != 1 or cfg["topk_group"] != 1 or not cfg["norm_topk_prob"]:
         raise ValueError("GLM-5.4 requires single-group normalized sigmoid routing")
@@ -1570,13 +1153,12 @@ def _loop_config(config: dict) -> tuple[dict, torch.device, int, int]:
         or cfg["rope_parameters"]["rope_type"] != "default"
     ):
         raise ValueError("GLM-5.4 requires interleaved default RoPE")
-    return cfg, device, rank, size
-
-
-class LocalColumnParallelLinear(ColumnParallelLinear):
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        output = F.linear(x, self.weight, self.bias)
-        return distributed.all_gather(output, dim=-1, world_size=self.tp_size, group_name="local_tp")
+    sections = cfg["rope_parameters"].get("mrope_section")
+    if sections is not None and (
+        len(sections) != 3 or min(sections) <= 0 or sum(sections) * 2 != cfg["qk_rope_head_dim"]
+    ):
+        raise ValueError("GLM-5.4 mRoPE requires three positive sections covering the rotary dimensions")
+    return cfg
 
 
 class PairedColumnParallelLinear(ColumnParallelLinear):
@@ -1587,71 +1169,106 @@ class PairedColumnParallelLinear(ColumnParallelLinear):
         return _gather_paired_tp(F.linear(x, weight), -1, self.tp_size)
 
 
-class Glm54ForCausalLM(PyModelBase):
-    def __init__(self, config: dict, parallel_config: dict, device: torch.device) -> None:
-        super().__init__()
-        config = {**config, **parallel_config, "device": device}
-        cfg, self.device, self.rank, self.size = _loop_config(config)
-        self.model = Glm54Model(cfg, self.device, self.rank, self.size)
-        self.local_head = cfg.get("reference_tp8", False) and not cfg["prefill_cp"]
-        head_size = self.size // 2 if self.local_head else self.size
-        if cfg.get("tp_projection_parts", 1) > 1:
-            head_type = PairedColumnParallelLinear
-        else:
-            head_type = LocalColumnParallelLinear if self.local_head else ColumnParallelLinear
-        self.lm_head = head_type(
-            cfg["hidden_size"],
-            cfg["vocab_size"] // head_size,
-            head_size,
-            gather_output=True,
-            dtype=torch.bfloat16,
-            device=self.device,
-        )
+def _column_projection(
+    parallel: dict[str, Any], device: torch.device, inputs: int, outputs: int
+) -> ColumnParallelLinear:
+    size = parallel["tp_size"]
+    linear = PairedColumnParallelLinear if parallel["tp_projection_parts"] > 1 else ColumnParallelLinear
+    proj = linear(inputs, outputs // size, size, gather_output=True, dtype=torch.bfloat16, device=device)
+    if isinstance(proj, PairedColumnParallelLinear):
+        proj.projection_part = parallel["cp_rank"]
+    return proj
 
-        if isinstance(self.lm_head, PairedColumnParallelLinear):
-            self.lm_head.projection_part = cfg["cp_rank"]
+
+class Glm54ForCausalLM(PyModelBase):
+    model_cls: ClassVar[type[Glm54Base]] = Glm54Model
+    supports_execution_config = True
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        parallel_config: dict[str, Any],
+        device: torch.device,
+        *,
+        execution_config: dict[str, Any],
+    ) -> None:
+        super().__init__()
+        parallel_config = build_parallel_config(parallel_config, execution_config, device)
+        model_config = build_model_config(config, parallel_config)
+        ep_size = parallel_config["ep_size"]
+        if ep_size > 1:
+            name, group_rank, group_size = distributed.moe_ep_hccl_info(
+                device, group_name="tp" if parallel_config["replica_local_dp"] else "moe_ep"
+            )
+            if (group_rank, group_size) != (parallel_config["ep_rank"], ep_size):
+                raise ValueError("GLM-5.4 EP communicator does not match expert ownership")
+            parallel_config["group_ep"] = name
+        self.model = self.model_cls(model_config, parallel_config, device)
+        if isinstance(self.model, Glm54Model):
+            self.lm_head = _column_projection(
+                parallel_config, device, model_config["hidden_size"], model_config["vocab_size"]
+            )
+        else:
+            self.lm_head = None
 
     @torch.no_grad()
-    def load_weights(self, state_dicts: list[NamedStateDict]) -> None:
-        tp_rank, tp_size = self.rank, self.size
-        ckpt = Glm54Checkpoint(state_dicts)
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        model = cast("Glm54Model", self.model)
+        layers = cast("Sequence[Glm54DecoderLayer]", model.layers)
+        loader = Glm54WeightLoader(state_dicts, model.parallel_config)
         prefix = "model.language_model."
-        self.model.embed_tokens.weight.copy_(ckpt.get(prefix + "embed_tokens.weight").chunk(tp_size, 1)[tp_rank])
-        head_size = tp_size // 2 if self.local_head else tp_size
-        self.lm_head.weight.copy_(ckpt.get("lm_head.weight").chunk(head_size, 0)[tp_rank % head_size])
-        self.model.norm.weight.copy_(ckpt.get(prefix + "norm.weight"))
-        for cycle, gate in enumerate(self.model.gates):
-            gate.weight.copy_(ckpt.get(f"loop_region_gate_1_{cycle}.weight"))
-            gate.bias.copy_(ckpt.get(f"loop_region_gate_1_{cycle}.bias"))
-        for layer_id, layer in enumerate(self.model.layers):
-            layer.load(ckpt, f"{prefix}layers.{layer_id}.", tp_rank, tp_size)
-            if tp_rank == 0 and (layer_id + 1) % 8 == 0:
-                logger.info(f"GLM-5.4 loaded {layer_id + 1}/{len(self.model.layers)} physical layers")
+        loader.load_sharded(model.embed_tokens.weight, prefix + "embed_tokens.weight", dim=1)
+        loader.load_sharded(cast("ColumnParallelLinear", self.lm_head).weight, "lm_head.weight", dim=0)
+        loader.load_tensor(model.norm.weight, prefix + "norm.weight")
+        for cycle, gate in enumerate(cast("Sequence[nn.Linear]", model.gates)):
+            loader.load_tensor(gate.weight, f"loop_region_gate_1_{cycle}.weight")
+            loader.load_tensor(gate.bias, f"loop_region_gate_1_{cycle}.bias")
+        for layer_id, layer in enumerate(layers):
+            layer.load(loader, f"{prefix}layers.{layer_id}.")
+            if loader.rank == 0 and (layer_id + 1) % 8 == 0:
+                logger.info(f"GLM-5.4 loaded {layer_id + 1}/{len(layers)} physical layers")
 
 
 class Glm54VLModel(Glm54ForCausalLM):
     accepts_visual_masks = True
 
-    def __init__(self, config: dict, parallel_config: dict, device: torch.device) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        parallel_config: dict[str, Any],
+        device: torch.device,
+        *,
+        execution_config: dict[str, Any],
+    ) -> None:
+        if execution_config.get("enable_graph") or execution_config.get("num_speculative_tokens"):
+            raise ValueError("GLM-5.4 multimodal requires eager execution without speculation")
         from xllm.python.models.glm5_next_vl import Glm5NextVisionConfig, Glm5NextVisionModel
 
-        root = json.loads((Path(config["model_path"]) / "config.json").read_text())
+        root = (
+            config
+            if "vision_config" in config and "text_config" in config
+            else json.loads((Path(config["model_path"]) / "config.json").read_text())
+        )
         vision, text = root["vision_config"], root["text_config"]
         if not text["rope_parameters"].get("mrope_section"):
             raise ValueError("GLM-5.4 vision requires mRoPE sections")
         if vision["out_hidden_size"] != text["hidden_size"]:
             raise ValueError("Vision projection must match the language model hidden size")
-        super().__init__({**config, "is_multimodal": True}, parallel_config, device)
-        cfg = Glm5NextVisionConfig.from_dict(vision, parallel_config)
-        cfg.attention_bias = vision["attention_bias"]
+        cfg = Glm5NextVisionConfig.from_dict({**vision, "mm_attention_bias": vision["attention_bias"]}, parallel_config)
         cfg.swiglu_limit = None
+        super().__init__(
+            root,
+            parallel_config,
+            device,
+            execution_config=execution_config,
+        )
         self.vision_model = Glm5NextVisionModel(cfg)
         frequencies = self.vision_model.rotary_pos_emb.inv_freq
         self.vision_model.to(device=device, dtype=torch.bfloat16)
         self.vision_model.rotary_pos_emb.inv_freq = frequencies.to(device=device)
 
     def encode(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
-        return self.vision_model(pixel_values.to(dtype=torch.bfloat16), grid_thw)
+        return self.vision_model(pixel_values, grid_thw)
 
     def get_input_embeddings(
         self,
@@ -1662,98 +1279,47 @@ class Glm54VLModel(Glm54ForCausalLM):
         image_mask: torch.Tensor | None = None,
         video_mask: torch.Tensor | None = None,
     ) -> MultimodalEmbeddings:
-        hidden = self.model.embed_tokens(input_ids.flatten())
-        for rows, mask in ((image_embeds, image_mask), (video_embeds, video_mask)):
+        model = cast("Glm54Model", self.model)
+        input_ids = input_ids.flatten()
+        visual: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for embeddings, mask in ((image_embeds, image_mask), (video_embeds, video_mask)):
             if mask is None:
-                if rows is not None:
+                if embeddings is not None:
                     raise ValueError("Visual embeddings require scheduled masks")
                 continue
-            mask = mask.flatten()
-            if mask.numel() != hidden.shape[0] or mask.dtype != torch.bool:
+            if mask.dtype != torch.bool or mask.numel() != input_ids.numel():
                 raise ValueError("Expected one boolean visual mask entry per token")
-            if rows is not None:
-                if rows.ndim != 2 or rows.shape[1] != hidden.shape[1]:
-                    raise ValueError("Invalid visual embedding width")
-                hidden.masked_scatter_(mask[:, None], rows.to(hidden))
+            if embeddings is None:
+                continue
+            if embeddings.ndim != 2 or embeddings.shape[1] != model.model_config["hidden_size"]:
+                raise ValueError("Invalid visual embedding width")
+            visual.append((embeddings, mask))
+        hidden = model.embed_tokens(input_ids)
+        for embeddings, mask in visual:
+            hidden.masked_scatter_(mask.reshape(-1, 1), embeddings.to(hidden))
         return MultimodalEmbeddings(hidden)
 
     @torch.no_grad()
-    def load_weights(self, state_dicts: list[NamedStateDict]) -> None:
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         self.vision_model.load_weights(state_dicts)
         super().load_weights(state_dicts)
 
 
-class Glm54MtpModel(nn.Module):
-    # The draft reads and produces rows in global order, including during PCP prefill.
-    restores_aux_hidden_under_cp = True
-    acl_graph_requires_host_kv_lengths = True
-    acl_graph_replica_local = True
-
-    def __init__(self, cfg: dict, device: torch.device, rank: int, size: int) -> None:
-        super().__init__()
-        self.embed_tokens: nn.Module | None = None
-        hidden = cfg["hidden_size"]
-        norm = dict(eps=cfg["rms_norm_eps"], dtype=torch.bfloat16, device=device)
-        self.enorm = nn.RMSNorm(hidden, **norm)
-        self.hnorm = nn.RMSNorm(hidden, **norm)
-        self.norm = nn.RMSNorm(hidden, **norm)
-        local_head = cfg.get("reference_tp8", False) and not cfg["prefill_cp"]
-        self.projection_size = size // 2 if local_head else size
-        if cfg.get("tp_projection_parts", 1) > 1:
-            projection_type = PairedColumnParallelLinear
-        else:
-            projection_type = LocalColumnParallelLinear if local_head else ColumnParallelLinear
-        self.eh_proj = projection_type(
-            2 * hidden,
-            hidden // self.projection_size,
-            self.projection_size,
-            gather_output=True,
-            dtype=torch.bfloat16,
-            device=device,
-        )
-        if isinstance(self.eh_proj, PairedColumnParallelLinear):
-            self.eh_proj.projection_part = cfg["cp_rank"]
-        self.replica_local_dp = cfg["replica_local_dp"]
-        self.cross_dp_ep = cfg.get("cross_dp_ep", False)
-        self.acl_graph_replica_local = not self.cross_dp_ep
-        self.draft_graph = cfg["draft_graph"]
-        self.first_draft_prelaunch = cfg["first_draft_prelaunch"]
-        self.graph_native_topk = cfg["native_topk"] and not cfg["ordered_topk"]
-        self.index_topk = cfg["index_topk"]
-        self.kv_split_size = cfg["kv_split_size"]
-        self.acl_graph_sharded_kv = self.kv_split_size > 1
-        self.cp_rank = cfg["cp_rank"]
-        self.supports_mtp_topk_reuse = True
-        if self.supports_mtp_topk_reuse and cfg["ordered_topk"]:
-            raise ValueError("GLM-5.4 MTP Top-K reuse requires the sequential short-context shortcut")
-        draft_cfg = cfg | {
+class Glm54MtpModel(Glm54Base):
+    def __init__(self, model_config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+        model_config = model_config | {
             "mlp_layer_types": ["sparse"],
             "indexer_types": ["full"],
-            "reuse_mtp_topk": self.supports_mtp_topk_reuse,
+            "loop_swa_window": 1,
         }
-        self.layer = Glm54DecoderLayer(draft_cfg, 0, device, rank, size)
-        rope = cfg["qk_rope_head_dim"]
-        theta = cfg["rope_parameters"]["rope_theta"]
-        self.register_buffer(
-            "inv_freq", theta ** (-torch.arange(0, rope, 2, device=device, dtype=torch.float32) / rope)
-        )
-
-    def can_execute_graph(self, input_ids: torch.Tensor, metadata: AttentionMetadata) -> bool:
-        if not self.draft_graph:
-            return False
-        lengths = metadata.kv_seq_lens_host_values
-        return (
-            not (
-                (getattr(metadata, "is_dummy", False) and not getattr(self, "cross_dp_ep", False))
-                or metadata.is_mixed
-                or metadata.is_prefill
-                or metadata.is_chunked_prefill
-            )
-            and lengths is not None
-            and len(lengths) == input_ids.numel()
-            and all(length > 0 for length in lengths)
-            and (self.graph_native_topk or all(length <= self.index_topk for length in lengths))
-        )
+        super().__init__(model_config, parallel_config, device)
+        self.layer_order = self.index_slots = (0,)
+        self.embed_tokens: nn.Module | None = None
+        hidden = model_config["hidden_size"]
+        self.enorm = nn.RMSNorm(hidden, eps=model_config["rms_norm_eps"], device=device, dtype=torch.bfloat16)
+        self.hnorm = nn.RMSNorm(hidden, eps=model_config["rms_norm_eps"], device=device, dtype=torch.bfloat16)
+        self.eh_proj = _column_projection(parallel_config, device, 2 * hidden, hidden)
+        self.layer = Glm54DecoderLayer(model_config, parallel_config, 0, device)
 
     def forward(
         self,
@@ -1761,111 +1327,52 @@ class Glm54MtpModel(nn.Module):
         positions: torch.Tensor,
         input_embedding: torch.Tensor | None = None,
         mtp_topk_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor]:
+    ) -> tuple[torch.Tensor, None, torch.Tensor]:
         context = get_forward_context()
-        context.layer_shared_cache["glm5_4_mtp_topk"] = mtp_topk_indices
-        if (
-            (self.replica_local_dp or getattr(self, "cross_dp_ep", False))
-            and getattr(context.metadata, "is_dummy", False)
-            and not (getattr(self, "cross_dp_ep", False) and getattr(context.metadata, "dsa_graph_mode", False))
-        ):
-            if getattr(self, "cross_dp_ep", False):
+        if self.skip_dummy_compute(context.metadata):
+            if self.cross_dp_ep:
                 empty = self.norm.weight.new_empty((0, self.norm.weight.numel()))
-                self.layer.mlp._forward_ep(empty, None)
+                self.layer.mlp.forward_ep(empty)
             hidden = self.norm.weight.new_zeros((input_ids.numel(), self.norm.weight.numel()))
-            if self.supports_mtp_topk_reuse:
-                indices = torch.arange(self.index_topk, device=input_ids.device)
-                return (hidden, None, indices.expand(input_ids.numel(), -1))
-            return hidden
+            indices = torch.arange(self.model_config["index_topk"], device=input_ids.device)
+            return hidden, None, indices.expand(input_ids.numel(), -1)
         if self.embed_tokens is None:
             raise RuntimeError("GLM-5.4 MTP requires the target token embedding")
         if input_embedding is None:
             raise RuntimeError("GLM-5.4 MTP requires the carried hidden states")
-        positions = positions.flatten()
-        token_hidden = self.embed_tokens(input_ids.flatten()).masked_fill(positions[:, None] == 0, 0)
+        self.validate_caches(context.layer_caches)
+        positions = positions.reshape(-1, 1)
+        batch = self.prepare_attention(context, positions, mtp_topk=mtp_topk_indices)
+        token_hidden = self.embed_tokens(input_ids.flatten()).masked_fill(positions == 0, 0)
         x = self.eh_proj(torch.cat((self.enorm(token_hidden), self.hnorm(input_embedding)), dim=-1))
-        angles = positions[:, None].float() * self.inv_freq
-        cos = angles.cos().to(x.dtype).unsqueeze(1)
-        sin = angles.sin().to(x.dtype).unsqueeze(1)
-        (cache,) = context.layer_caches
-        if cache.key is None:
-            raise ValueError("GLM-5.4 MTP requires a paged MLA cache")
-        metadata = context.metadata
-        page_size = cache.key.shape[1]
-        sharded_kv = (
-            ShardedKvBatch.build(
-                metadata,
-                KVShardLayout(page_size, self.kv_split_size, self.cp_rank),
-                preserve_local_kv=self.layer.projection_parts > 1,
-            )
-            if self.kv_split_size > 1
-            else None
-        )
-        requests, slots = _decode_requests(
-            metadata,
-            page_size,
-            1,
-            x.device,
-            device_lengths=self.first_draft_prelaunch
-            and not (
-                getattr(metadata, "is_dummy", False)
-                or metadata.is_prefill
-                or metadata.is_chunked_prefill
-                or metadata.is_mixed
-            ),
-            sharded_kv=sharded_kv,
-        )
         wait_for_kv_layer(0)
-        x, topk = self.layer(x, cos, sin, slots, cache, None, requests, None, sharded_kv=sharded_kv)
+        x, topk = self.layer(x, batch, 0, [])
         record_layer_event(0)
         hidden = self.norm(x)
-        if self.supports_mtp_topk_reuse:
-            # Short rows attend every causal key. Extend their sequential
-            # indices so the same seed remains usable across the Top-K boundary.
-            seeds = [self._complete_topk_seed(indices) for indices in topk]
-            return (hidden, None, torch.cat(seeds))
-        return hidden
-
-    def _complete_topk_seed(self, indices: torch.Tensor) -> torch.Tensor:
-        if indices.shape[1] == self.index_topk:
-            return indices
-        suffix = torch.arange(indices.shape[1], self.index_topk, device=indices.device)
-        return torch.cat((indices, suffix.expand(indices.shape[0], -1)), dim=1)
+        index_topk = self.model_config["index_topk"]
+        for i, indices in enumerate(topk):
+            if indices.shape[1] != index_topk:
+                suffix = torch.arange(indices.shape[1], index_topk, device=indices.device)
+                topk[i] = torch.cat((indices, suffix.expand(indices.shape[0], -1)), dim=1)
+        return hidden, None, (topk[0].contiguous() if len(topk) == 1 else torch.cat(topk))
 
 
-class Glm54MtpForCausalLM(PyModelBase):
-    def __init__(self, config: dict, parallel_config: dict, device: torch.device) -> None:
-        super().__init__()
-        config = {**config, **parallel_config, "device": device}
-        cfg, device, rank, size = _loop_config(config)
-        self.rank, self.size = rank, size
-        self.model = Glm54MtpModel(cfg, device, rank, size)
-        self.lm_head = None
+class Glm54MtpForCausalLM(Glm54ForCausalLM):
+    model_cls: ClassVar[type[Glm54Base]] = Glm54MtpModel
 
     @torch.no_grad()
-    def load_weights(self, state_dicts: list[NamedStateDict]) -> None:
-        tp_rank, tp_size = self.rank, self.size
-        ckpt = Glm54Checkpoint(state_dicts)
-        roots = ("model.language_model.layers.78.", "model.layers.78.", "model.layers.0.")
-        layout = next(
-            ((root, root) for root in roots if ckpt.has(root + "eh_proj.weight")),
-            None,
-        )
-        if layout is None and ckpt.has("model.eh_proj.weight") and ckpt.has("model.layers.0.input_layernorm.weight"):
-            layout = ("model.layers.0.", "model.")
-        if layout is None:
-            raise KeyError(f"GLM-5.4 MTP checkpoint has no draft layer under {roots}")
-        root, projection_root = layout
-        self.model.layer.load(ckpt, root, tp_rank, tp_size)
-        norm_name = next(
-            (name for name in (root + "shared_head.norm.weight", "model.shared_head.norm.weight") if ckpt.has(name)),
-            None,
-        )
-        if norm_name is None:
-            raise KeyError("GLM-5.4 MTP checkpoint has no draft head norm")
-        self.model.norm.weight.copy_(ckpt.get(norm_name))
-        self.model.enorm.weight.copy_(ckpt.get(projection_root + "enorm.weight"))
-        self.model.hnorm.weight.copy_(ckpt.get(projection_root + "hnorm.weight"))
-        size = self.model.projection_size
-        self.model.eh_proj.weight.copy_(ckpt.get(projection_root + "eh_proj.weight").chunk(size, 0)[tp_rank % size])
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        model = cast("Glm54MtpModel", self.model)
+        loader = Glm54WeightLoader(state_dicts, model.parallel_config)
+        projection = loader.mtp_projection()
+        projection_root = projection.removesuffix("eh_proj.weight")
+        root = "model.layers.0." if projection_root == "model." else projection_root
+        norm_name = root + "shared_head.norm.weight"
+        if not loader.has(norm_name):
+            norm_name = "model.shared_head.norm.weight"
+        loader.load_tensor(model.norm.weight, norm_name)
+        loader.load_tensor(model.enorm.weight, projection_root + "enorm.weight")
+        loader.load_tensor(model.hnorm.weight, projection_root + "hnorm.weight")
+        loader.load_sharded(model.eh_proj.weight, projection, dim=0)
+        model.layer.load(loader, root)
         logger.info(f"GLM-5.4 loaded the MTP draft layer from {root}")

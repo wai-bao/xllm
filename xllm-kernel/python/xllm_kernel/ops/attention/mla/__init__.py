@@ -68,6 +68,13 @@ def has_mla_preprocess_v2() -> bool:
     return bool(torch.ops.xllm_kernel.has_mla_preprocess_v2())
 
 
+def is_nz_cache(kv_cache: torch.Tensor) -> bool:
+    import torch_npu
+
+    get_format = getattr(torch_npu, "get_npu_format", None)
+    return get_format is not None and get_format(kv_cache) == torch_npu.Format.FRACTAL_NZ
+
+
 def mla_preprocess_v2(
     hidden: torch.Tensor,
     input_norm_weight: torch.Tensor,
@@ -91,10 +98,7 @@ def mla_preprocess_v2(
     kv_cache: torch.Tensor,
     rope_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
-    q_lora_rank: int,
-    qk_rope_head_dim: int,
     norm_epsilon: float,
-    cache_mode: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return Q-down, Q-latent and Q-RoPE and update the selected KV cache slots.
 
@@ -124,10 +128,10 @@ def mla_preprocess_v2(
         kv_cache,
         rope_cache,
         slot_mapping,
-        q_lora_rank,
-        qk_rope_head_dim,
+        q_norm_weight.numel(),
+        rope_cos.shape[-1],
         norm_epsilon,
-        cache_mode,
+        3 if is_nz_cache(kv_cache) else 1,
     )
 
 

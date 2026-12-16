@@ -33,6 +33,10 @@ if Platform.is_npu():
     def fused_add_rms_norm(
         value: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if value.ndim == 3 and residual.ndim == 2:
+            from .ascendc import reduce_add_rms_norm
+
+            return reduce_add_rms_norm(value, residual, weight, eps)
         output, _, summed = _npu_add_rms_norm(value, residual, weight, eps)
         return output, summed
 
