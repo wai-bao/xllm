@@ -252,6 +252,9 @@ void ChatServiceImpl::process_request_from_service(
                                x_request_id,
                                x_request_time,
                                has_tool_call_parser(master->options()));
+  if (master->options().tool_call_parser().value_or("") == "kimi_k3") {
+    request_params.skip_special_tokens = false;
+  }
   if (!rpc_request.has_routing() &&
       ModelConfig::is_python_model_impl(
           ModelConfig::get_instance().model_impl())) {
@@ -295,6 +298,9 @@ void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
                        call->get_x_request_id(),
                        call->get_x_request_time(),
                        has_tool_call_parser(master.options()));
+  if (master.options().tool_call_parser().value_or("") == "kimi_k3") {
+    params.skip_special_tokens = false;
+  }
   auto callback = make_http_chat_callback(call, params, master.handle());
   master.handle_request(mm_service_utils::build_text_messages(request),
                         /*tokens=*/std::nullopt,
@@ -329,6 +335,9 @@ void ChatServiceImpl::process_http(std::shared_ptr<MMChatCall> call,
                        call->get_x_request_id(),
                        call->get_x_request_time(),
                        has_tool_call_parser(master->options()));
+  if (master->options().tool_call_parser().value_or("") == "kimi_k3") {
+    params.skip_special_tokens = false;
+  }
   MMInput mm_input(call->take_request_payload());
   if (request.has_routing()) {
     params.decode_address = request.routing().decode_name();
