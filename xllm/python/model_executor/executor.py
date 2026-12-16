@@ -263,23 +263,8 @@ class ModelExecutor:
         if not attention_layers:
             raise ValueError("Python model does not contain an Attention layer")
 
-        # GLM-Next mixes DSA (MLA) and KDA (linear-attention) layers with
-        # different head/dim configs; the paged backend only serves the DSA
-        # layers, so it is built from the first DSA layer and the "identical
-        # config across all layers" check is skipped. Non-GLM-Next models keep
-        # the upstream behavior: backend from the first layer plus the
-        # identical-config check. DSA layers are tagged with the
-        # ``is_glm_next_mla`` class attribute so this dispatch does not have to
-        # import glm5_next (that import pulls KDA kernel transitive deps and
-        # fails on builds without them).
-        first_attention = next(
-            (
-                layer
-                for layer in attention_layers
-                if getattr(layer, "is_glm_next_mla", False) or getattr(layer, "attention_kind", None) == "mla"
-            ),
-            None,
-        )
+        # Only MLA layers use the paged backend in hybrid MLA/KDA models.
+        first_attention = next((layer for layer in attention_layers if getattr(layer, "is_hybrid_mla", False)), None)
         if first_attention is None:
             first_attention = attention_layers[0]
             expected_config = self._attention_config(first_attention)

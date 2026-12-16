@@ -1292,7 +1292,7 @@ class DeepseekV3Indexer(nn.Module):
         return value
 
     def refresh_key_cache(
-        self, hidden: torch.Tensor, ctx: MlaIndexContext, cos_sin: tuple[torch.Tensor, torch.Tensor]
+        self, hidden: torch.Tensor, ctx: MlaIndexContext, cos_sin: tuple[torch.Tensor, torch.Tensor] | None
     ) -> None:
         self._update_index_cache(self._project_key(hidden), ctx, cos_sin)
 
@@ -1300,12 +1300,12 @@ class DeepseekV3Indexer(nn.Module):
         self,
         k: torch.Tensor,
         ctx: MlaIndexContext,
-        cos_sin: tuple[torch.Tensor, torch.Tensor],
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> None:
         k = self.k_norm(k)
-        if self.indexer_rope_interleave:
+        if cos_sin is not None and self.indexer_rope_interleave:
             k = self._apply_interleaved_rope(k, cos_sin)
-        else:
+        elif cos_sin is not None:
             _validate_rope_cos_sin(cos_sin, k, self.rope_dim, False, "indexer cache K")
             k_pe, k_nope = torch.split(k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
             k_pe = apply_rotary_half(k_pe.unsqueeze(1), *cos_sin).squeeze(1)
@@ -1329,7 +1329,7 @@ class DeepseekV3Indexer(nn.Module):
     def _project_query(
         self,
         qr: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        cos_sin: tuple[torch.Tensor, torch.Tensor],
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
         if isinstance(qr, tuple):
             assert isinstance(self.wq_b, W8A8AttentionLinear)
@@ -1337,6 +1337,8 @@ class DeepseekV3Indexer(nn.Module):
         else:
             q = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim)
+        if cos_sin is None:
+            return q
         if self.indexer_rope_interleave:
             return self._apply_interleaved_rope(q, cos_sin)
         _validate_rope_cos_sin(cos_sin, q, self.rope_dim, False, "indexer query")
@@ -1349,14 +1351,14 @@ class DeepseekV3Indexer(nn.Module):
         hidden: torch.Tensor,
         qr: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         ctx: MlaIndexContext,
-        query_cos_sin: tuple[torch.Tensor, torch.Tensor],
+        query_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         key_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         *,
         cache_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        actual_seq_q = ctx.actual_seq_q
-        actual_seq_kv = ctx.actual_seq_kv
         cache_hidden = hidden if cache_hidden is None else cache_hidden
+        if bool(self.rope_dim) != (query_cos_sin is not None):
+            raise ValueError("Indexer query cos/sin must match the configured rotary dimension")
         cp = ctx.cp_context
         key_rope = query_cos_sin if key_cos_sin is None else key_cos_sin
         if cp is not None and cp.query_index.numel() == 0:
@@ -1433,7 +1435,7 @@ class DeepseekV3Indexer(nn.Module):
                     dim=1,
                 )
 
-            qli_metadata = ctx.get_quant_indexer_metadata(required_q_heads, self.head_dim, self.topk, cmp_ratio)
+            qli_metadata = ctx.get_quant_indexer_metadata(q, self.topk, cmp_ratio)
             topk = kernels.quant_lightning_indexer(
                 q,
                 index_cache,
@@ -1441,49 +1443,19 @@ class DeepseekV3Indexer(nn.Module):
                 q_scale,
                 index_cache_scale,
                 qli_metadata,
-                actual_seq_q,
-                actual_seq_kv,
+                ctx.actual_seq_q,
+                ctx.actual_seq_kv,
                 block_table,
                 self.topk,
                 cmp_ratio,
             )
         else:
-            topk = self._select_unquantized(q, index_cache, weights, ctx, block_table)
+            topk = kernels.paged_lightning_indexer(q, index_cache, weights, ctx, block_table, self.topk)
         if ctx.cp_context is not None:
             local_topk = topk.new_full((ctx.cp_context.total_local, *topk.shape[1:]), -1)
             local_topk.index_copy_(0, ctx.cp_context.query_index, topk)
             topk = local_topk
         return topk
-
-    def _select_unquantized(
-        self,
-        q: torch.Tensor,
-        index_cache: torch.Tensor,
-        weights: torch.Tensor,
-        ctx: MlaIndexContext,
-        block_table: torch.Tensor,
-    ) -> torch.Tensor:
-        key_heads = index_cache.size(2) if index_cache.dim() >= 3 else 1
-        shape = (q.size(0), key_heads, self.topk)
-        indices = torch.empty(shape, dtype=torch.int32, device=q.device)
-        values = torch.empty(shape, dtype=torch.bfloat16, device=q.device)
-        return kernels.lightning_indexer_out(
-            q,
-            index_cache,
-            weights,
-            ctx.actual_seq_q,
-            ctx.actual_seq_kv,
-            block_table,
-            "TND",
-            "PA_BSND",
-            self.topk,
-            3,
-            9223372036854775807,
-            9223372036854775807,
-            False,
-            indices,
-            values,
-        )
 
 
 class DeepseekV3MoE(nn.Module):

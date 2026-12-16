@@ -445,15 +445,6 @@ def test_glm_indexer_projection_overlap_matches_serial(
         checksum = q.float().sum(dim=(1, 2)) + weights.float().sum(dim=1) + k.float().sum()
         return (checksum * 1024).round().to(torch.int32).view(-1, 1, 1).expand(-1, 1, indexer.topk)
 
-    def _select_out(*args: object) -> torch.Tensor:
-        indices, values = args[-2:]
-        assert indices.dtype == torch.int32
-        assert values.dtype == torch.bfloat16
-        assert values.shape == indices.shape
-        indices.copy_(_select(*args[:-2]))
-        values.zero_()
-        return indices
-
     def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int) -> torch.Tensor:
         value = x[..., start : start + cos.size(-1)]
         c, s = cos[:, None, 0::2], sin[:, None, 0::2]
@@ -463,7 +454,7 @@ def test_glm_indexer_projection_overlap_matches_serial(
         return x
 
     monkeypatch.setattr(glm5_2.kernels, "npu_inplace_partial_rotary_mul", _rope, raising=False)
-    monkeypatch.setattr(glm5_2.kernels, "lightning_indexer_out", _select_out, raising=False)
+    monkeypatch.setattr(glm5_2.kernels, "paged_lightning_indexer", _select, raising=False)
     monkeypatch.setattr(glm5_2.kernels, "quant_lightning_indexer", _select, raising=False)
     monkeypatch.setattr(
         glm5_2.kernels,

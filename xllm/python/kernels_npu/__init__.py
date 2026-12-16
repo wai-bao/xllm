@@ -129,6 +129,7 @@ _EXPORTS = {
         "kv_quant_sparse_flash_attention",
         "lightning_indexer",
         "lightning_indexer_out",
+        "paged_lightning_indexer",
         "pool_key_indexer",
         "supports_pool_key_indexer",
         "quant_lightning_indexer",

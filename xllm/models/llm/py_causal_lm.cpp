@@ -268,34 +268,32 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   parallel_config["kv_split_rank"] = parallel_args.kv_split_rank();
   parallel_config["layerwise_split_size"] = layerwise_split_size;
   parallel_config["layerwise_split_rank"] = layerwise_split_rank;
-  py::dict constructor_config = model_config.attr(/*key=*/"copy")();
-  constructor_config["num_speculative_tokens"] =
-      context.num_speculative_tokens();
-  constructor_config["enable_engram_host_offload"] =
+  py::dict execution_config;
+  execution_config["num_speculative_tokens"] = context.num_speculative_tokens();
+  execution_config["enable_engram_host_offload"] =
       ModelConfig::get_instance().enable_engram_host_offload();
-  constructor_config["enable_dsa_multi_stream"] =
+  execution_config["enable_dsa_multi_stream"] =
       context.enable_dsa_multi_stream();
-  constructor_config["enable_eplb"] = eplb_config.enabled;
-  constructor_config["enable_attn_dp_weight_sharding"] =
+  execution_config["enable_eplb"] = eplb_config.enabled;
+  execution_config["enable_attn_dp_weight_sharding"] =
       context.enable_attn_dp_weight_sharding();
 #if defined(USE_NPU)
   const auto& quant = context.get_quant_args();
-  constructor_config["quantize_type"] = quant.quantize_type();
-  constructor_config["quant_method"] = quant_method;
-  constructor_config["quant_group_size"] = quant.group_size();
-  constructor_config["quant_version"] = quant.quant_version();
+  model_config["quantize_type"] = quant.quantize_type();
+  model_config["quant_method"] = quant_method;
+  model_config["quant_group_size"] = quant.group_size();
+  model_config["quant_version"] = quant.quant_version();
   const auto& flash_comm1_options = context.get_flash_comm1_options();
-  constructor_config["enable_flashcomm1"] =
-      flash_comm1_options.enable_flashcomm1;
-  constructor_config["flashcomm1_min_prefill_tokens"] =
+  execution_config["enable_flashcomm1"] = flash_comm1_options.enable_flashcomm1;
+  execution_config["flashcomm1_min_prefill_tokens"] =
       flash_comm1_options.min_prefill_tokens;
-  constructor_config["enable_mmrs_fusion"] =
+  execution_config["enable_mmrs_fusion"] =
       flash_comm1_options.enable_mmrs_fusion;
-  constructor_config["mmrs_comm_mode"] = flash_comm1_options.mmrs_comm_mode;
-  constructor_config["enable_fused_mc2"] = kernel_config.enable_fused_mc2() > 0;
+  execution_config["mmrs_comm_mode"] = flash_comm1_options.mmrs_comm_mode;
+  execution_config["enable_fused_mc2"] = kernel_config.enable_fused_mc2() > 0;
   if (is_v41 && kernel_config.enable_fused_mc2() == 1 &&
       parallel_args.mc2_group_ != nullptr) {
-    constructor_config["v41_mc2_comm_name"] =
+    execution_config["v41_mc2_comm_name"] =
         parallel_args.mc2_group_->hccl_comm_name(/*init_comm=*/false);
   }
   if (is_glm5_next_target_model_type(model_type)) {
@@ -303,17 +301,20 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
         EPLBConfig::get_instance().expert_parallel_degree();
   }
   if (mega_moe_comm_resource_ != nullptr) {
-    constructor_config["enable_mega_moe"] = true;
-    constructor_config["mega_moe_context"] =
+    execution_config["enable_mega_moe"] = true;
+    execution_config["mega_moe_context"] =
         mega_moe_comm_resource_->context_tensor();
-    constructor_config["mega_moe_ccl_buffer_size"] =
+    execution_config["mega_moe_ccl_buffer_size"] =
         mega_moe_comm_resource_->ccl_buffer_size();
-    constructor_config["mega_moe_num_max_tokens_per_rank"] =
+    execution_config["mega_moe_num_max_tokens_per_rank"] =
         mega_moe_comm_resource_->max_num_tokens_per_rank();
   }
 #endif
-  py_model_ = registry.attr(/*key=*/"get_model_class")(module_name)(
-      constructor_config, parallel_config, model_device);
+  py_model_ = registry.attr(/*key=*/"create_model")(module_name,
+                                                    model_config,
+                                                    parallel_config,
+                                                    execution_config,
+                                                    model_device);
   if (model_type == "deepseek_v4" && !context.is_draft_engine() &&
       context.num_speculative_tokens() > 0) {
     py_model_.attr(/*key=*/"model").attr(/*key=*/"capture_pre_hc_head") = true;

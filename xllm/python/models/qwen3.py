@@ -23,9 +23,9 @@ The model does not import FlashInfer, own wrappers, or call plan.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 import torch
 import torch.nn as nn
@@ -234,8 +234,13 @@ class Qwen3Attention(nn.Module):
         self.o_proj.process_weights_after_loading()
 
 
+class DecoderAttention(Protocol):
+    def __call__(self, *args: Any, **kwargs: Any) -> torch.Tensor: ...
+    def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None: ...
+
+
 class Qwen3DecoderLayer(nn.Module):
-    build_attention = Qwen3Attention
+    build_attention: ClassVar[Callable[..., DecoderAttention]] = Qwen3Attention
 
     def __init__(
         self,
@@ -288,6 +293,12 @@ class Qwen3DecoderLayer(nn.Module):
 
 
 class Qwen3Model(nn.Module):
+    @staticmethod
+    def gather_rope(
+        cos_sin_cache: torch.Tensor, positions: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        return None, None
+
     embedding_rotation: torch.Tensor | None = None
 
     def __init__(
@@ -296,7 +307,7 @@ class Qwen3Model(nn.Module):
         device: torch.device,
         *,
         create_embedding: bool = True,
-        decoder_layer_type: type[Qwen3DecoderLayer] = Qwen3DecoderLayer,
+        decoder_layer_type: Callable[..., Qwen3DecoderLayer] = Qwen3DecoderLayer,
     ) -> None:
         super().__init__()
         dtype = cfg.dtype
@@ -353,6 +364,7 @@ class Qwen3Model(nn.Module):
                 raise NotImplementedError("aux hidden capture does not support context parallelism")
             hidden = cp_shard_rows(hidden, cp_context)
             positions = cp_shard_positions(positions, cp_context).contiguous()
+        cos, sin = self.gather_rope(self.rotary.cos_sin_cache, positions)
         residual: torch.Tensor | None = None
         aux_hidden_buffer = self.aux_hidden_capture.create_buffer(hidden)
         for i, layer in enumerate(self.layers):
@@ -361,8 +373,8 @@ class Qwen3Model(nn.Module):
                 residual,
                 positions,
                 self.rotary.cos_sin_cache,
-                None,
-                None,
+                cos,
+                sin,
                 mrope_section,
             )
             self.aux_hidden_capture.capture_layer(i, hidden, residual, aux_hidden_buffer)

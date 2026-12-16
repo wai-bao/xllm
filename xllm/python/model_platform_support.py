@@ -23,6 +23,7 @@ MODEL_PLATFORM_SUPPORT: dict[str, dict[str, bool]] = {
     "qwen3_5_mtp": {"cuda": False, "npu": True},
     "qwen3_5_vl": {"cuda": False, "npu": True},
     "qwen3_dflash": {"cuda": False, "npu": True},
+    "mla_dflash2": {"cuda": False, "npu": True},
     "qwen3_dflash2": {"cuda": False, "npu": True},
     "qwen3_dspark": {"cuda": False, "npu": True},
     "qwen3_vl": {"cuda": False, "npu": True},

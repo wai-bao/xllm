@@ -257,9 +257,9 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
       CHECK_GT(args.dflash2_selector_rank(), 0);
       CHECK_GT(args.dflash2_selector_top_k(), 0);
       CHECK_LE(args.dflash2_selector_top_k(), args.vocab_size());
-      args.model_type(/*value=*/"DFlash2DraftModel");
       if (config.value_or<std::string>("dflash_config.attention_mode", "") ==
           "mla") {
+        args.model_type(/*value=*/"DFlash2MLADraftModel");
         args.enable_mla(/*enable_mla=*/true);
         args.kv_lora_rank(config.value_or<int32_t>("kv_lora_rank", 0));
         args.q_lora_rank(config.value_or<int32_t>("q_lora_rank", 0));
@@ -269,6 +269,8 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
         args.sliding_window(config.value_or<int32_t>("sliding_window", 0));
         args.attention_args().causal(
             config.value_or<bool>("dflash_config.causal", true));
+      } else {
+        args.model_type(/*value=*/"DFlash2DraftModel");
       }
     } else if (is_block_diffusion) {
       args.model_type(/*value=*/"DFlashDraftModel");

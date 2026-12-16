@@ -53,7 +53,6 @@ def _config_dict(**overrides) -> dict:
         "dp_size": 1,
         "dp_rank": 0,
         "dtype": "float32",
-        "num_speculative_tokens": 3,
     }
     values.update(overrides)
     return values
@@ -161,7 +160,12 @@ def test_checkpoint_preserves_draft_owned_vocabulary_weights(
         platform.setattr(current_platform, "device_type", lambda: "npu")
         model = cast(
             "DFlash2Qwen3ForCausalLM",
-            registry.get_model_class("DFlash2DraftModel")(*split_parallel_config(_config_dict()), torch.device("cpu")),
+            registry.create_model(
+                "DFlash2DraftModel",
+                *split_parallel_config(_config_dict()),
+                {"num_speculative_tokens": 3},
+                torch.device("cpu"),
+            ),
         )
     tensors = {
         "embed_tokens.weight": torch.full((8, 4), 99.0),

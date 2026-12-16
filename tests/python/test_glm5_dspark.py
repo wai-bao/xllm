@@ -161,8 +161,6 @@ def test_absorbed_mla_matches_expanded_dense_attention(model: Glm5DSparkForCausa
     with forward_context(ForwardContext(_Backend(), torch.device("cpu"), SimpleNamespace(), [])):
         actual = attention(hidden, cos, sin)
     torch.testing.assert_close(actual, reference)
-    for weight in attention._kv_weights():
-        assert weight.untyped_storage().data_ptr() == attention.kv_b_proj.weight.untyped_storage().data_ptr()
 
 
 def test_context_writes_compressed_latent_and_rotary_cache_only(

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 from xllm_kernel.ops.attention import dsa as _dsa_attention
 from xllm_kernel.ops.attention.dsa.indexer import lightning_indexer, lightning_indexer_out
@@ -29,6 +31,9 @@ from xllm_kernel.ops.attention.dsa.indexer import (
 from xllm_kernel.ops.attention.dsa.indexer import (
     scatter_nd_update as scatter_nd_update,
 )
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import MlaIndexContext
 
 
 def supports_pool_key_indexer(head_dim: int, topk: int, pool_size: int) -> bool:
@@ -193,6 +198,34 @@ def pool_key_indexer(
     )
 
 
+def paged_lightning_indexer(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    weights: torch.Tensor,
+    context: MlaIndexContext,
+    block_table: torch.Tensor | None,
+    topk: int,
+) -> torch.Tensor:
+    shape = (query.size(0), key.size(2), topk)
+    return lightning_indexer_out(
+        query,
+        key,
+        weights,
+        context.actual_seq_q,
+        context.actual_seq_kv,
+        block_table,
+        "TND",
+        "PA_BSND",
+        topk,
+        3,
+        2**63 - 1,
+        2**63 - 1,
+        False,
+        torch.empty(shape, dtype=torch.int32, device=query.device),
+        torch.empty(shape, dtype=torch.bfloat16, device=query.device),
+    )
+
+
 def sparse_flash_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -204,10 +237,10 @@ def sparse_flash_attention(
     query_rope: torch.Tensor | None,
     key_rope: torch.Tensor | None,
     scale_value: float,
-    sparse_block_size: int,
-    layout_query: str,
-    layout_kv: str,
-    sparse_mode: int,
+    sparse_block_size: int = 1,
+    layout_query: str = "TND",
+    layout_kv: str = "PA_BSND",
+    sparse_mode: int = 3,
 ) -> torch.Tensor:
     """Attend to the key blocks selected by :func:`lightning_indexer`.
 
@@ -538,6 +571,7 @@ __all__ = [
     "kv_quant_sparse_flash_attention",
     "lightning_indexer",
     "lightning_indexer_out",
+    "paged_lightning_indexer",
     "pool_key_indexer",
     "supports_pool_key_indexer",
     "quant_lightning_indexer",

@@ -332,7 +332,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
             return_value=SimpleNamespace(cp_context=cp_context),
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache") as reshape,
-        patch.object(kernels, "sparse_flash_attention_out", return_value=torch.ones_like(q_latent)) as sparse,
+        patch.object(kernels, "sparse_flash_attention", return_value=torch.ones_like(q_latent)) as sparse,
     ):
         output = backend.execute_mla(q_latent, None, k_latent, None, layer, topk)
 
@@ -403,7 +403,7 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
         patch.object(npu_paged_attention, "reshape_paged_cache"),
         patch.object(
             kernels,
-            "sparse_flash_attention_out",
+            "sparse_flash_attention",
             side_effect=lambda query, *_args: torch.ones_like(query),
         ) as sparse,
     ):
@@ -476,16 +476,16 @@ def test_mla_request_attention_checks_kernel_capability(separate_rope: bool) -> 
     query_rope = torch.zeros(6, 2, 4)
     cache = torch.zeros(4, 8, 1, 8)
     rope_cache = torch.zeros(4, 8, 1, 4)
-    block_table = torch.tensor([[1], [2]], dtype=torch.int32)
+    backend._block_table_i32 = torch.tensor([[1], [2]], dtype=torch.int32)
     layer = Attention(num_heads=2, num_kv_heads=1, head_dim=8, scale=0.125, sliding_window=0, layer_id=0, causal=False)
     with patch.object(backend, "_fia_with_rope", return_value=(query, None)) as kernel:
         if not separate_rope:
             backend._fia_with_rope = None
             with pytest.raises(RuntimeError, match="separate RoPE support"):
-                backend._mla_block_fia_v2(query, query_rope, cache, rope_cache, block_table, layer)
+                backend._mla_block_fia_v2(query, query_rope, cache, rope_cache, layer)
             kernel.assert_not_called()
             return
-        assert backend._mla_block_fia_v2(query, query_rope, cache, rope_cache, block_table, layer) is query
+        assert backend._mla_block_fia_v2(query, query_rope, cache, rope_cache, layer) is query
     mask = kernel.call_args.kwargs["atten_mask"]
     assert mask.shape == (2, 1, 3, 8)
     assert not mask[0, :, :, :4].any()

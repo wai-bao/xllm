@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -33,21 +33,6 @@ from xllm.python.models import glm5_2
 if TYPE_CHECKING:
     from xllm.python.attention.backend import MlaIndexContext
     from xllm.python.models.deepseek_v32 import W8A8AttentionLinear
-
-
-def _indexer_out(select):
-    """Preserve the caller-owned indices and BF16 values kernel contract."""
-
-    def write(*args):
-        indices, values = args[-2:]
-        assert indices.dtype == torch.int32
-        assert values.dtype == torch.bfloat16
-        assert values.shape == indices.shape
-        indices.copy_(select(*args[:-2]))
-        values.zero_()
-        return indices
-
-    return write
 
 
 def _three_token_plan(rank: int) -> CpContext:
@@ -198,7 +183,7 @@ def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
         patch.object(glm5_2.kernels, "dynamic_quant", side_effect=_dynamic_quant, create=True),
         patch.object(glm5_2.kernels, "scatter_nd_update", side_effect=_scatter, create=True),
         patch.object(glm5_2.kernels, "quant_lightning_indexer", side_effect=select, create=True),
-        patch.object(glm5_2.kernels, "lightning_indexer_out", side_effect=_indexer_out(select), create=True),
+        patch.object(glm5_2.kernels, "paged_lightning_indexer", side_effect=select, create=True),
         patch("xllm.python.model_executor.cp_utils.distributed.all_gather", side_effect=all_gather, create=True),
     ):
         backend.prepare(metadata)
@@ -306,8 +291,8 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         assert args[5:] == (1, max(lengths), 1, 1)
         return torch.empty(0, dtype=torch.int32)
 
-    def select(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, *args: object) -> torch.Tensor:
-        q_ends, kv_lengths, blocks = args[3:6] if quantized else args[:3]
+    def select(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, *args: Any) -> torch.Tensor:
+        q_ends, kv_lengths, blocks = args[3:6] if quantized else (args[0].actual_seq_q, args[0].actual_seq_kv, args[1])
         assert weights.shape[0] == len(owned_tokens)
         assert q_ends.tolist() == list(range(1, len(owned_tokens) + 1))
         assert kv_lengths.tolist() == lengths
@@ -325,8 +310,8 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         patch.object(glm5_2.kernels, "quant_lightning_indexer_metadata", side_effect=indexer_metadata, create=True),
         patch.object(
             glm5_2.kernels,
-            "quant_lightning_indexer" if quantized else "lightning_indexer_out",
-            side_effect=select if quantized else _indexer_out(select),
+            "quant_lightning_indexer" if quantized else "paged_lightning_indexer",
+            side_effect=select,
             create=True,
         ),
         patch("xllm.python.model_executor.cp_utils.distributed.all_gather", side_effect=all_gather, create=True),
@@ -510,8 +495,8 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         forward_context(ForwardContext(None, torch.device("cpu"), None, [], execution_state=None)),
         patch.object(
             glm5_2.kernels,
-            "lightning_indexer_out",
-            side_effect=_indexer_out(select),
+            "paged_lightning_indexer",
+            side_effect=select,
             create=True,
         ),
     ):

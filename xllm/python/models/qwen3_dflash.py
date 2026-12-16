@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -27,6 +27,7 @@ from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
 from xllm.python import distributed
 from xllm.python.layers import ColumnParallelLinear, HiddenParallelEmbedding, RMSNorm
+from xllm.python.layers.rotary_embedding import apply_rotary_half, gather_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import (
     ParallelLoadContext,
@@ -78,14 +79,12 @@ class DFlashQwen3Config(Qwen3Config):
     def validate(self) -> None:
         if self.hidden_size <= 0 or self.n_layers <= 0 or self.n_heads <= 0:
             raise ValueError("invalid Qwen3-style block-diffusion dimensions")
-        if min(self.tp_size, self.dp_size) <= 0:
-            raise ValueError("parallel sizes must be positive")
-        if self.tp_size * self.dp_size != self.world_size:
-            raise ValueError("world_size must equal tp_size * dp_size")
         if not 0 <= self.dp_rank < self.dp_size:
             raise ValueError("dp_rank must be in [0, dp_size)")
         if not 0 <= self.tp_rank < self.tp_size:
             raise ValueError("tp_rank must be in [0, tp_size)")
+        if self.tp_size * self.dp_size != self.world_size:
+            raise ValueError("world_size must equal tp_size * dp_size")
         if self.hidden_size % self.tp_size:
             raise ValueError("hidden_size must be divisible by tp_size")
         if self.vocab_size % self.tp_size:
@@ -98,6 +97,17 @@ class DFlashQwen3Config(Qwen3Config):
         if self.layers_to_capture:
             raise ValueError("DFlash draft model does not support layers_to_capture")
         gqa_head_split(self.n_heads, self.n_kv_heads, self.tp_size)
+
+
+def draft_kv_pairs(layers: Sequence[nn.Module], caches: list[LayerCache]) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    if len(caches) != len(layers):
+        raise ValueError("draft KV cache layer count mismatch")
+    pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for layer_id, cache in enumerate(caches):
+        if cache.key is None or cache.value is None:
+            raise RuntimeError(f"draft KV cache is missing for layer {layer_id}")
+        pairs.append((cache.key, cache.value))
+    return pairs
 
 
 def load_draft_lm_head(
@@ -166,7 +176,7 @@ class DFlashQwen3Model(Qwen3Model):
         cfg: DFlashQwen3Config,
         device: torch.device,
         *,
-        decoder_layer_type: type[Qwen3DecoderLayer] = Qwen3DecoderLayer,
+        decoder_layer_type: Callable[..., Qwen3DecoderLayer] = Qwen3DecoderLayer,
     ) -> None:
         super().__init__(
             cfg,
@@ -202,8 +212,8 @@ class DFlashQwen3Model(Qwen3Model):
             if has_bias:
                 kv_biases.append(attention.qkv_proj.bias[attention.q_size :])
             k_norm_weights.append(attention.k_norm.weight)
-        self._fused_kv_weight = torch.cat(kv_weights, dim=0).detach().contiguous()
-        self._fused_kv_bias = torch.cat(kv_biases, dim=0).detach().contiguous() if has_bias else None
+        self._fused_kv_weight = torch.cat(kv_weights, dim=0).detach()
+        self._fused_kv_bias = torch.cat(kv_biases, dim=0).detach() if has_bias else None
         self._k_norm_weights = torch.stack(k_norm_weights, dim=0).detach().float().view(self.cfg.n_layers, 1, 1, -1)
 
     def write_context_kv(
@@ -214,8 +224,7 @@ class DFlashQwen3Model(Qwen3Model):
         kv_caches: list[LayerCache],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
-        if len(kv_caches) != self.cfg.n_layers:
-            raise ValueError("draft KV cache layer count mismatch")
+        pairs = draft_kv_pairs(self.layers, kv_caches)
         if self._fused_kv_weight is None or self._k_norm_weights is None:
             raise RuntimeError("draft context KV buffers are not initialized")
 
@@ -240,29 +249,13 @@ class DFlashQwen3Model(Qwen3Model):
         keys = (normalized * self._k_norm_weights).to(all_kv.dtype)
         del keys_fp32, variance, normalized
 
-        flat_keys = keys.reshape(self.cfg.n_layers * num_context, num_kv_heads, self.cfg.head_dim)
-        repeated_positions = positions.to(torch.long).repeat(self.cfg.n_layers)
-        cos_sin = self.rotary.cos_sin_cache.index_select(0, repeated_positions)
-        cos_half, sin_half = cos_sin.chunk(2, dim=-1)
-        cos = torch.cat((cos_half, cos_half), dim=-1).unsqueeze(1)
-        sin = torch.cat((sin_half, sin_half), dim=-1).unsqueeze(1)
-        first, second = flat_keys.chunk(2, dim=-1)
-        rotated = torch.cat((-second, first), dim=-1)
-        all_keys = (flat_keys * cos + rotated * sin).view_as(keys)
-        del keys, flat_keys, repeated_positions, cos_sin, cos_half, sin_half, cos, sin, first, second, rotated
+        cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.to(torch.long))
+        all_keys = apply_rotary_half(keys, cos, sin)
+        del keys, cos, sin
         all_values = all_kv[1].contiguous()
 
-        for layer_id, cache in enumerate(kv_caches):
-            key_cache, value_cache = cache.key, cache.value
-            if key_cache is None or value_cache is None:
-                raise RuntimeError(f"draft KV cache is missing for layer {layer_id}")
-            reshape_paged_cache(
-                cache_slots,
-                all_keys[layer_id].contiguous(),
-                all_values[layer_id],
-                key_cache,
-                value_cache,
-            )
+        for layer_id, (key, value) in enumerate(pairs):
+            reshape_paged_cache(cache_slots, all_keys[layer_id], all_values[layer_id], key, value)
             if layer_synchronizer is not None and layer_synchronizer.record_event(layer_id) is False:
                 return None
         return projected_hidden
@@ -289,15 +282,24 @@ class DFlashQwen3Model(Qwen3Model):
 
 class DFlashQwen3ForCausalLM(PyModelBase):
     model: DFlashQwen3Model
-    config_cls: type[DFlashQwen3Config] = DFlashQwen3Config
-    model_cls: type[DFlashQwen3Model] = DFlashQwen3Model
+    config_cls: ClassVar[type[DFlashQwen3Config]] = DFlashQwen3Config
 
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        parallel_config: dict[str, Any],
+        device: torch.device,
+        *,
+        execution_config: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__()
         self.cfg = self.config_cls.from_dict(config, parallel_config)
         self.cfg.validate()
-        self.model = self.model_cls(self.cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.model = self.build_model(execution_config or {}, device)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.lm_head = None
+
+    def build_model(self, execution_config: dict[str, Any], device: torch.device) -> DFlashQwen3Model:
+        return DFlashQwen3Model(self.cfg, device)
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))

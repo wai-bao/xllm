@@ -530,7 +530,7 @@ class TestModelExecutorConstruction:
     )
     def test_glm_next_mixed_layers_build_backend_from_dsa(self, mock_backend: MagicMock) -> None:
         class _DsaAttention(Attention):
-            is_glm_next_mla = True
+            is_hybrid_mla = True
 
         class _FakeGlmNext(nn.Module):
             def __init__(self) -> None:

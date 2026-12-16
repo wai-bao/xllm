@@ -1168,10 +1168,7 @@ class Glm5NextMlaAttention(Attention):
     fallback. NoPE uses rope_dim=0 and q_pe/k_pe=None.
     """
 
-    # Marker so the Python executor can identify GLM-Next DSA layers without
-    # importing this module (the import would pull KDA kernel transitive deps
-    # and fail on builds without them).
-    is_glm_next_mla: bool = True
+    is_hybrid_mla = True
     supports_cp_nope_prefill: bool = True
     mla_index_context_builder = KPoolMlaIndexContextBuilder
 

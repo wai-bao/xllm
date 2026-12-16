@@ -166,24 +166,16 @@ void require_attributes(
   }
 }
 
-// Keep the longest suffix that can still become an incomplete delimiter.
-size_t partial_token_overlap(std::string_view text, std::string_view marker) {
-  if (marker.empty()) {
-    return 0;
-  }
-  const size_t maximum = std::min(text.size(), marker.size() - 1);
-  for (size_t overlap = maximum; overlap > 0; --overlap) {
-    if (text.substr(text.size() - overlap) ==
-        marker.substr(/*pos=*/0, overlap)) {
-      return overlap;
+size_t response_prefix_size(std::string_view text) {
+  const size_t response_size = text.size();
+  for (size_t overlap = std::min(response_size, kResponseEnd.size() - 1);
+       overlap > 0;
+       --overlap) {
+    if (text.ends_with(kResponseEnd.substr(/*pos=*/0, overlap))) {
+      return response_size - overlap;
     }
   }
-  return 0;
-}
-
-std::string safe_prefix(std::string_view text, std::string_view marker) {
-  const size_t overlap = partial_token_overlap(text, marker);
-  return std::string(text.substr(/*pos=*/0, text.size() - overlap));
+  return response_size;
 }
 
 void skip_whitespace(std::string_view text, size_t* cursor) {
@@ -362,13 +354,10 @@ void parse_response_tail(std::string_view text,
                          const std::vector<JsonTool>& tools,
                          ParseSnapshot& snapshot) {
   size_t cursor = 0;
-  // Whitespace between blocks carries no response or argument content.
   skip_whitespace(text, &cursor);
-  const std::string_view tail = text.substr(cursor);
-  // Calls are published atomically after all arguments and the envelope have
-  // validated. Executing a valid prefix of a malformed batch is unsafe.
+  const bool has_tools = text.substr(cursor).starts_with(kToolsStart);
   std::vector<ToolCallItem> calls;
-  if (tail.starts_with(kToolsStart)) {
+  if (has_tools) {
     const size_t tools_body_start = cursor + kToolsStart.size();
     const size_t tools_end = text.find(kToolsEnd, tools_body_start);
     if (tools_end == std::string_view::npos) {
@@ -384,14 +373,12 @@ void parse_response_tail(std::string_view text,
           allowed_tool_names);
     }
     cursor = tools_end + kToolsEnd.size();
-  } else if (kToolsStart.starts_with(tail)) {
-    // No calls have been parsed on this branch; wait for the tools opener.
+    skip_whitespace(text, &cursor);
+  } else if (kToolsStart.starts_with(text.substr(cursor))) {
     return;
   }
 
-  skip_whitespace(text, &cursor);
-  const std::string_view message_tail(text.data() + cursor,
-                                      text.size() - cursor);
+  const auto message_tail = text.substr(cursor);
   if (!message_tail.starts_with(kMessageEnd)) {
     if (kMessageEnd.starts_with(message_tail)) {
       return;
@@ -400,9 +387,7 @@ void parse_response_tail(std::string_view text,
         /*what_arg=*/"K3 output is missing its message end marker.");
   }
   cursor += kMessageEnd.size();
-  // The required structural message close completes the protocol. The optional
-  // end_of_msg stop token may be withheld by sequence output, absent or split
-  // across chunks. Its prefix is ignored, not used to establish completion.
+  // The optional stop token can be split or withheld by sequence output.
   std::string_view remainder = text.substr(cursor);
   if (remainder.starts_with(kEndOfMessageToken)) {
     remainder.remove_prefix(kEndOfMessageToken.size());
@@ -415,7 +400,7 @@ void parse_response_tail(std::string_view text,
     throw std::invalid_argument(
         /*what_arg=*/"Unexpected content after the K3 message.");
   }
-  if (tools.empty() && tail.starts_with(kToolsStart)) {
+  if (tools.empty() && has_tools) {
     LOG(WARNING) << "Ignoring Kimi K3 tools block: no tools were declared.";
   }
   snapshot.protocol_complete_ = true;
@@ -425,26 +410,18 @@ void parse_response_tail(std::string_view text,
 void parse_snapshot(std::string_view text,
                     const std::vector<JsonTool>& tools,
                     ParseSnapshot& snapshot) {
-  size_t cursor = 0;
-
   if (text.starts_with(kResponseStart)) {
-    cursor += kResponseStart.size();
+    text.remove_prefix(kResponseStart.size());
   } else if (kResponseStart.starts_with(text)) {
     return;
   }
 
-  // The generation prompt already opens the response block when thinking is
-  // disabled, so generated text legitimately starts with response content.
-  const size_t response_end = text.find(kResponseEnd, cursor);
+  const size_t response_end = text.find(kResponseEnd);
   if (response_end == std::string_view::npos) {
-    const std::string_view response_body(text.data() + cursor,
-                                         text.size() - cursor);
-    // Length-limited generation may end inside a response. Return its safe
-    // prefix, but never expose an incomplete protocol delimiter as content.
-    snapshot.content_ = safe_prefix(response_body, kResponseEnd);
+    snapshot.content_ = text.substr(/*pos=*/0, response_prefix_size(text));
     return;
   }
-  snapshot.content_ = text.substr(cursor, response_end - cursor);
+  snapshot.content_ = text.substr(/*pos=*/0, response_end);
   parse_response_tail(
       text.substr(response_end + kResponseEnd.size()), tools, snapshot);
 }
@@ -489,37 +466,24 @@ StreamingParseResult KimiK3Detector::parse_streaming_increment(
   if (stream_state_ == StreamState::RESPONSE) {
     const size_t response_end = buffer_.find(kResponseEnd);
     if (response_end == std::string::npos) {
-      // Release emitted text; only a possible split delimiter stays buffered.
-      const size_t safe_size =
-          buffer_.size() - partial_token_overlap(buffer_, kResponseEnd);
+      const size_t safe_size = response_prefix_size(buffer_);
       content_delta = buffer_.substr(/*pos=*/0, safe_size);
       buffer_.erase(/*pos=*/0, safe_size);
       return StreamingParseResult(std::move(content_delta));
     }
     content_delta = buffer_.substr(/*pos=*/0, response_end);
     buffer_.erase(/*pos=*/0, response_end + kResponseEnd.size());
-    // This is the only transition into TAIL. Its offset is still the initial
-    // zero; subsequent TAIL calls append without erasing the searched bytes.
     stream_state_ = StreamState::TAIL;
   }
 
-  // Search using the previous call's offset before computing the next one.
-  // Tool arguments need complete blocks. Scan only newly appended bytes and
-  // defer argument parsing until the message closes, rather than reparsing
-  // all accumulated arguments on every generated token.
-  const size_t message_end = buffer_.find(kMessageEnd, tail_search_offset_);
-  if (message_end == std::string::npos) {
-    // Only an unsuccessful search proves old bytes contain no complete marker.
-    // Retain marker_length - 1 bytes to catch a close split across chunks.
-    // A found marker must remain searchable if tail validation is incomplete.
+  if (buffer_.find(kMessageEnd, tail_search_offset_) == std::string::npos) {
+    // Keep enough bytes to recognize a delimiter split across chunks.
     tail_search_offset_ = buffer_.size() > kMessageEnd.size() - 1
                               ? buffer_.size() - (kMessageEnd.size() - 1)
                               : 0;
     return StreamingParseResult(std::move(content_delta));
   }
 
-  // A partial tools opener alone cannot reach this point: wait above for
-  // the message close before validating the complete tail.
   ParseSnapshot snapshot;
   try {
     parse_response_tail(buffer_, tools, snapshot);
@@ -529,10 +493,7 @@ StreamingParseResult KimiK3Detector::parse_streaming_increment(
     buffer_.clear();
     return StreamingParseResult(std::move(content_delta));
   }
-  // Keep the search offset unchanged if validation is incomplete: a message
-  // close can occur inside an unclosed tools block. Later chunks must retry
-  // that candidate. Completion or an exception ends parsing, so neither path
-  // needs to advance the offset.
+  // Retry the same marker if it occurred inside an unfinished tools block.
   if (snapshot.protocol_complete_) {
     stream_state_ = StreamState::DONE;
     buffer_.clear();

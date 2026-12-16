@@ -55,7 +55,6 @@ def has_rope_dim(tensor: torch.Tensor | None) -> TypeGuard[torch.Tensor]:
 
 @dataclass(frozen=True, slots=True)
 class MlaUnabsorbedPrefill:
-    query_nope: torch.Tensor
     key_nope: torch.Tensor
     value: torch.Tensor
 
@@ -650,6 +649,17 @@ def normalize_layer_caches(caches: Sequence[LayerCacheInput]) -> list[LayerCache
     return normalized
 
 
+def host_query_boundaries(metadata: ExecutionMetadataSource) -> list[int] | None:
+    starts = metadata.q_cu_seq_lens
+    offsets = metadata.q_cu_seq_lens_host_values
+    if offsets:
+        if len(offsets) == starts.numel():
+            return list(offsets)
+        if len(offsets) + 1 == starts.numel():
+            return [0, *offsets]
+    return starts.tolist() if starts.device.type == "cpu" else None
+
+
 class ExecutionMetadataSource(Protocol):
     slot_mapping: torch.Tensor
     q_cu_seq_lens: torch.Tensor
@@ -738,7 +748,7 @@ class MlaIndexContext:
     actual_seq_q: torch.Tensor
     actual_seq_kv: torch.Tensor
     index_cache_scale: torch.Tensor | None
-    get_quant_indexer_metadata: Callable[[int, int, int, int], torch.Tensor]
+    get_quant_indexer_metadata: Callable[[torch.Tensor, int, int], torch.Tensor]
     update_index_cache: Callable[[torch.Tensor, torch.Tensor | None], None]
     materialize_index_cache: Callable[
         [],
