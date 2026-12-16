@@ -94,7 +94,7 @@ class Glm5NextVisionConfig:
     # GLM-5.3-Flash SwiGLU clamp limit. HF's Glm5NextConfig injects this into the
     # vision config from text_config.swiglu_limit (always 10.0 for this
     # checkpoint). Applied to gate/up projections in VisionMLP + VisionPatchMerger.
-    swiglu_limit: float = 10.0
+    swiglu_limit: float | None = 10.0
     tp_size: int = 1
     tp_rank: int = 0
 
@@ -357,8 +357,9 @@ class VisionMLP(nn.Module):
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         gate = self.gate_proj(hidden_state)
         up = self.up_proj(hidden_state)
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        if self.swiglu_limit is not None:
+            gate = gate.clamp(min=None, max=self.swiglu_limit)
+            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
         return self.down_proj(self.act_fn(gate) * up)
 
 
@@ -387,7 +388,7 @@ class VisionBlock(nn.Module):
         return hidden_states
 
 
-class VisionPatchMerger(nn.Module):
+class VisionPatchMerger(VisionMLP):
     """Patch merger matching ``GlmOcrVisionPatchMerger``.
 
     proj -> GELU(LayerNorm(proj(x))) -> down_proj(act_fn(gate_proj(x)) * up_proj(x))
@@ -413,34 +414,24 @@ class VisionPatchMerger(nn.Module):
         hidden_act: str,
         bias: bool = False,
         tp_size: int = 1,
-        swiglu_limit: float = 10.0,
+        swiglu_limit: float | None = 10.0,
     ) -> None:
-        super().__init__()
-        assert context_dim % tp_size == 0, f"merger context_dim {context_dim} not divisible by tp_size {tp_size}"
+        super().__init__(
+            Glm5NextVisionConfig(
+                hidden_size=dim,
+                intermediate_size=context_dim,
+                hidden_act=hidden_act,
+                tp_size=tp_size,
+                swiglu_limit=swiglu_limit,
+            ),
+            bias=bias,
+        )
         self.proj = nn.Linear(dim, dim, bias=bias)
         self.post_projection_norm = nn.LayerNorm(dim)
-        context_local = context_dim // tp_size
-        self.gate_proj = ColumnParallelLinear(dim, context_local, tp_size, bias=bias)
-        self.up_proj = ColumnParallelLinear(dim, context_local, tp_size, bias=bias)
-        self.down_proj = RowParallelLinear(context_local, dim, tp_size, bias=bias)
         self.act1 = nn.GELU()
-        if hidden_act == "silu":
-            self.act_fn = F.silu
-        elif hidden_act == "gelu":
-            self.act_fn = F.gelu
-        else:
-            raise ValueError(f"Unsupported hidden_act: {hidden_act}")
-        # GLM-5.3-Flash SwiGLU clamp (HF Glm5NextVisionPatchMerger).
-        self.swiglu_limit = swiglu_limit
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
-        hidden_state = self.proj(hidden_state)
-        hidden_state = self.act1(self.post_projection_norm(hidden_state))
-        gate = self.gate_proj(hidden_state)
-        up = self.up_proj(hidden_state)
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-        return self.down_proj(self.act_fn(gate) * up)
+        return super().forward(self.act1(self.post_projection_norm(self.proj(hidden_state))))
 
 
 # ---------------------------------------------------------------------------

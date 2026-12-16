@@ -531,15 +531,6 @@ TokenizerArgsLoader ModelRegistry::get_tokenizer_args_loader(
   return instance->model_registry_[name].tokenizer_args_loader;
 }
 
-bool ModelRegistry::has_dit_model_factory(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-  const auto it = instance->model_registry_.find(name);
-  if (it == instance->model_registry_.end()) {
-    return false;
-  }
-  return it->second.dit_model_factory != nullptr;
-}
-
 void ModelRegistry::register_graph_kv_capacity(const std::string& name,
                                                GraphKVCapacityAdapter adapter) {
   get_instance()->model_registry_[name].graph_kv_capacity_adapter =
@@ -721,6 +712,8 @@ std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
     std::string python_model_name = context.get_model_args().model_type();
     if (is_glm5_next_target_model_type(python_model_name)) {
       python_model_name = "glm5_next_vl";
+    } else if (python_model_name == "glm_loop") {
+      python_model_name = "glm_loop_vl";
     } else {
       python_model_name = canonical_model_registration_name(python_model_name);
     }

@@ -58,7 +58,6 @@ TEST(ModelRegistryTest, PythonModelMetadataRetainsBackendDiscovery) {
 
 TEST(ModelRegistryTest, ResolvesPythonOnlyDiTWithCustomModelId) {
   constexpr char kModelType[] = "MiniMaxH3ModularPipeline";
-  EXPECT_FALSE(ModelRegistry::has_dit_model_factory(kModelType));
   EXPECT_EQ(resolve_dit_model_type(kModelType, "minimax-h3"), kModelType);
   EXPECT_EQ(resolve_dit_model_type("UnknownPipeline", "custom"), "custom");
 }
@@ -70,9 +69,6 @@ TEST(ModelRegistryTest, QwenImageEditPoliciesDistinguishReferenceCounts) {
       resolve_dit_model_type("QwenImageEditPlusPipeline", "edit-plus"));
   ASSERT_NE(edit, nullptr);
   ASSERT_NE(plus, nullptr);
-  EXPECT_FALSE(ModelRegistry::has_dit_model_factory("QwenImageEditPipeline"));
-  EXPECT_FALSE(
-      ModelRegistry::has_dit_model_factory("QwenImageEditPlusPipeline"));
 
   DiTRequestParams params;
   params.input_params.prompt = "Change the background";
@@ -112,7 +108,6 @@ TEST(ModelRegistryTest, QwenImageEditValidatesPackedLatentsBeforeBatching) {
 
 TEST(ModelRegistryTest, PythonWanResolvesAliasAndTransformerDtype) {
   constexpr char kModelType[] = "WanImageToVideoPipeline";
-  EXPECT_FALSE(ModelRegistry::has_dit_model_factory(kModelType));
   EXPECT_EQ(resolve_dit_model_type(kModelType, "wan-i2v"), kModelType);
 
   auto loader = ModelRegistry::get_model_args_loader("WanTransformer3DModel");
