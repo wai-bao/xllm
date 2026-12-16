@@ -18,7 +18,6 @@ limitations under the License.
 #include <c10/util/Logging.h>
 #include <dlfcn.h>
 #include <torch_npu/csrc/aten/CustomFunctions.h>
-#include <torch_npu/csrc/framework/OpParamMaker.h>
 
 #include <array>
 #include <cstdint>
@@ -124,12 +123,8 @@ aclTensor* create_packed_scale_view(const torch::Tensor& packed,
 }  // namespace
 
 bool has_mega_moe() {
-#ifdef XLLM_HAS_APPLY_DETERMINISTIC_LEVEL
   const auto& api = mega_moe_api();
   return api.launch && api.workspace;
-#else
-  return false;
-#endif
 }
 
 // CANN 9.3's MegaMoe API includes shared-expert inputs and float-array
@@ -160,7 +155,7 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
     int64_t topo_type,
     int64_t rank_num_per_server) {
   CHECK(has_mega_moe())
-      << "MegaMoe requires aclnnMegaMoe and torch_npu ApplyDeterministicLevel.";
+      << "aclnnMegaMoe is not available in libopapi_transformer.";
   CHECK(context.defined()) << "MegaMoe expects a defined context tensor.";
   CHECK(context.dim() == 1) << "MegaMoe expects 1D context.";
   CHECK(context.scalar_type() == torch::kInt)
@@ -341,12 +336,10 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_mega_moe(
   auto* acl_bias2 = bias2 ? ConvertType(*bias2) : nullptr;
   InitExecCommonCtx();
   const auto stream = GetAclStream();
-#ifdef XLLM_HAS_APPLY_DETERMINISTIC_LEVEL
   at_npu::native::ApplyDeterministicLevel(
       static_cast<int64_t>(c10_npu::GetDeterministicLevel()),
       torch::globalContext().deterministicAlgorithms(),
       /*isOpapi=*/true);
-#endif
   uint64_t workspace_size = 0;
   auto* workspace_size_ptr = &workspace_size;
   aclOpExecutor* executor = nullptr;

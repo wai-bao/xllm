@@ -22,7 +22,7 @@ limitations under the License.
 #include "core/kv_cache/storage/tensor_byte_size.h"
 #include "core/util/utils.h"
 #if defined(USE_NPU)
-#include "acl/acl.h"
+#include "acl/acl_rt.h"
 #ifdef TORCH_HIGHER_THAN_PTA6
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
 #include <torch_npu/csrc/framework/OpCommand.h>

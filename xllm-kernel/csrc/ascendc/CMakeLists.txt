@@ -69,8 +69,6 @@ if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
         "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
         APPEND PROPERTY INCLUDE_DIRECTORIES
         "${ASCEND_CANN_PACKAGE_PATH}/include/op_common"
-        "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc"
-        "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/base"
         "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/op_common")
     set_property(SOURCE "${qli_v2_metadata}/op_host/op_api/aclnn_quant_lightning_indexer_v2_metadata_va.cpp"
         "${qli_sparse_metadata}/op_host/op_api/aclnn_quant_sparse_lightning_indexer_metadata_va.cpp"
@@ -328,10 +326,7 @@ npu_op_library(cust_optiling TILING
     ${generated_fallback}
 )
 foreach(target cust_optiling cust_op_proto)
-    target_include_directories(${target} PRIVATE
-        "${ASCEND_CANN_PACKAGE_PATH}/include/op_common"
-        "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/base"
-        "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/op_common")
+    target_include_directories(${target} PRIVATE "${ASCEND_CANN_PACKAGE_PATH}/include/op_common")
     target_link_libraries(${target} PRIVATE "${ASCEND_CANN_PACKAGE_PATH}/lib64/libops_base.so")
 endforeach()
 target_include_directories(cust_optiling PRIVATE
@@ -340,7 +335,6 @@ target_include_directories(cust_optiling PRIVATE
     "${qli}/op_host"
     "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc"
     "${ASCEND_CANN_PACKAGE_PATH}/include/op_common/op_host"
-    "${ASCEND_CANN_PACKAGE_PATH}/pkg_inc/op_common/op_host"
 )
 target_link_libraries(cust_optiling PRIVATE
     "${ASCEND_CANN_PACKAGE_PATH}/lib64/libascendalog.so"
