@@ -19,8 +19,11 @@ if(DEFINED ENV{XLLM_YLT_CACHE})
   endif()
 endif()
 
-set(BUILD_UNIT_TESTS OFF)
-add_subdirectory(Mooncake)
+block()
+  set(BUILD_UNIT_TESTS OFF)
+  string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,--exclude-libs,libglog.a:libgflags.a")
+  add_subdirectory(Mooncake)
+endblock()
 
 target_include_directories(mooncake_store PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/Mooncake/mooncake-transfer-engine/include
