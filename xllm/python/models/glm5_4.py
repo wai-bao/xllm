@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GLM-5.x text inference on Ascend with MXFP8 weights and paged BF16 KV."""
+"""GLM-5.4 BF16 inference on Ascend A3."""
 
 from __future__ import annotations
 
@@ -33,11 +33,10 @@ from scripts.logger import logger
 from xllm.python import distributed
 from xllm.python.attention.backend import AttentionMetadata, LayerCache
 from xllm.python.attention.kv_shard_layout import KVShardLayout
-from xllm.python.kernels_npu.mxfp import E8M0, dynamic_mx_quant, quant_matmul_mx
 from xllm.python.kernels_npu.sparse_attention import lightning_indexer, sparse_flash_attention_lse
-from xllm.python.kernels_npu.weight_layout import format_cast_nz
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
+from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.layers.moe_parallel import shared_expert_stream
 from xllm.python.model_executor.cp_utils import CpContext, cp_merge_rows, cp_shard_positions, cp_shard_rows
@@ -48,16 +47,16 @@ from xllm.python.model_executor.forward_context import (
     wait_for_kv_layer,
 )
 from xllm.python.model_loader.scoped_weight_loader import StateDictLike
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.platform import current_platform
 
 
-class _NamedStateDict(StateDictLike, Protocol):
+class NamedStateDict(StateDictLike, Protocol):
     def keys(self) -> Sequence[str]: ...
 
 
-class _Checkpoint:
-    def __init__(self, shards: Sequence[_NamedStateDict]) -> None:
+class Glm54Checkpoint:
+    def __init__(self, shards: Sequence[NamedStateDict]) -> None:
         self._shards = {name: shard for shard in shards for name in shard.keys()}
 
     def has(self, name: str) -> bool:
@@ -66,17 +65,30 @@ class _Checkpoint:
     def get(self, name: str) -> torch.Tensor:
         return self._shards[name].get_tensor(name)
 
-    def mx(self, name: str) -> tuple[torch.Tensor, torch.Tensor]:
-        weight, scale = self.get(name + ".weight"), self.get(name + ".weight_scale_inv")
-        if weight.dtype != torch.float8_e4m3fn or scale.dtype != torch.uint8:
-            raise ValueError(f"Invalid MXFP8 tensor dtypes for {name}: {weight.dtype}, {scale.dtype}")
-        if scale.shape != (weight.shape[0], weight.shape[1] // 32):
-            raise ValueError(f"Invalid MXFP8 scale shape for {name}: {scale.shape}")
-        return weight, scale
+    def projection(self, name: str, rank: int = 0, size: int = 1, dim: int = 0) -> torch.Tensor:
+        weight = self.get(name + ".weight")
+        if weight.shape[dim] % size:
+            raise ValueError(f"Cannot shard {name} across {size} ranks")
+        shard = weight.chunk(size, dim)[rank]
+        if weight.dtype == torch.bfloat16:
+            return shard.contiguous()
+        scale = self.get(name + ".weight_scale_inv")
+        if (
+            weight.dtype != torch.float8_e4m3fn
+            or scale.dtype != torch.uint8
+            or scale.shape != (weight.shape[0], weight.shape[1] // 32)
+        ):
+            raise ValueError(f"Invalid MXFP8 projection {name}")
+        if shard.shape[1] % 32:
+            raise ValueError(f"{name} splits an MXFP8 group")
+        # Expand only the local shard on the host. A3 lacks native E4M3 matmul.
+        values = shard.cpu().float().unflatten(-1, (-1, 32))
+        factors = torch.exp2(scale.chunk(size, dim)[rank].cpu().float() - 127)
+        return values.mul_(factors.unsqueeze(-1)).flatten(-2).bfloat16()
 
 
 @dataclass(frozen=True)
-class _Layout:
+class Glm54Layout:
     prelude: int
     loop: int
     cycles: int
@@ -92,52 +104,24 @@ class _Layout:
         return (self.cycles - 1) * self.loop
 
 
-class _MxLinear(nn.Module):
-    def __init__(self, device: torch.device, *, scale_alg: int = 0) -> None:
+class Glm54Linear(nn.Module):
+    def __init__(self, device: torch.device) -> None:
         super().__init__()
         self.device = device
-        self.scale_alg = scale_alg
         self.register_buffer("weight", None)
-        self.register_buffer("scale", None)
 
-    def load(self, ckpt: _Checkpoint, name: str, rank: int, size: int, dim: int | None = None) -> None:
-        weight, scale = ckpt.mx(name)
-        if dim is not None:
-            weight = weight.chunk(size, dim)[rank]
-            scale = scale.chunk(size, dim)[rank]
-        out, width = weight.shape
-        self.weight = weight.T.contiguous().to(self.device)
-        self.scale = scale.reshape(out, width // 64, 2).transpose(0, 1).contiguous().to(self.device)
+    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int, dim: int | None = None) -> None:
+        weight = ckpt.projection(name) if dim is None else ckpt.projection(name, rank, size, dim)
+        self.weight = weight.to(self.device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        q, s = dynamic_mx_quant(x.contiguous(), scale_alg=self.scale_alg)
-        return self.forward_quantized(q, s)
-
-    def forward_quantized(self, codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-        return quant_matmul_mx(codes, self.weight, self.scale, scales)
+        return F.linear(x, self.weight)
 
     def forward_partials(self, x: torch.Tensor, parts: int) -> torch.Tensor:
-        if self.scale is None:
-            return torch.stack(
-                [
-                    F.linear(value, weight)
-                    for value, weight in zip(x.chunk(parts, dim=-1), self.weight.chunk(parts, dim=-1), strict=True)
-                ]
-            )
-        codes, scales = dynamic_mx_quant(x.contiguous(), scale_alg=self.scale_alg)
-        return self.quantized_partials(codes, scales, parts)
-
-    def quantized_partials(self, codes: torch.Tensor, scales: torch.Tensor, parts: int) -> torch.Tensor:
         return torch.stack(
             [
-                quant_matmul_mx(value.contiguous(), weight, scale, activation_scale.contiguous())
-                for value, weight, scale, activation_scale in zip(
-                    codes.chunk(parts, dim=-1),
-                    self.weight.chunk(parts, dim=0),
-                    self.scale.chunk(parts, dim=0),
-                    scales.chunk(parts, dim=-2),
-                    strict=True,
-                )
+                F.linear(value, weight)
+                for value, weight in zip(x.chunk(parts, dim=-1), self.weight.chunk(parts, dim=-1), strict=True)
             ]
         )
 
@@ -155,33 +139,25 @@ def _sum_from_local_rank(partials: torch.Tensor, rank: int) -> torch.Tensor:
     return reduced
 
 
-class _DenseMLP(nn.Module):
+class Glm54MLP(nn.Module):
     def __init__(self, device: torch.device) -> None:
         super().__init__()
-        self.gate = _MxLinear(device)
-        self.up = _MxLinear(device)
-        self.down = _MxLinear(device)
-        self.fused_swiglu = False
+        self.gate_up = Glm54Linear(device)
+        self.down = Glm54Linear(device)
         self.projection_parts = 1
         self.return_partials = False
 
-    def load(self, ckpt: _Checkpoint, name: str, rank: int, size: int) -> None:
-        self.gate.load(ckpt, name + "gate_proj", rank, size, 0)
-        self.up.load(ckpt, name + "up_proj", rank, size, 0)
+    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int) -> None:
+        self.gate_up.weight = torch.cat(
+            [ckpt.projection(name + key, rank, size) for key in ("gate_proj", "up_proj")]
+        ).to(self.gate_up.device)
         self.down.load(ckpt, name + "down_proj", rank, size, 1)
 
     def forward(self, x: torch.Tensor, part: int | None = None) -> torch.Tensor:
-        gate, up = self.gate(x), self.up(x)
-        if self.fused_swiglu:
-            q, scale = _swiglu_mx_quant(torch.cat((gate, up), dim=-1))
-            if self.projection_parts == 1:
-                return quant_matmul_mx(q, self.down.weight, self.down.scale, scale)
-            partials = self.down.quantized_partials(q, scale, self.projection_parts)
-        else:
-            activated = F.silu(gate) * up
-            if self.projection_parts == 1:
-                return self.down(activated)
-            partials = self.down.forward_partials(activated, self.projection_parts)
+        activated = torch_npu.npu_swiglu(self.gate_up(x), dim=-1)
+        if self.projection_parts == 1:
+            return self.down(activated)
+        partials = self.down.forward_partials(activated, self.projection_parts)
         if part is not None:
             return partials[part]
         if self.return_partials:
@@ -189,42 +165,19 @@ class _DenseMLP(nn.Module):
         return partials.float().sum(dim=0)
 
 
-def _swiglu_mx_quant(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    codes, scales = torch_npu.npu_swiglu_mx_quant(
-        gate_up,
-        activate_left=True,
-        dst_type=torch.float8_e4m3fn,
-    )
-    return codes, scales.view(torch.uint8)
-
-
-def _grouped_mm(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    groups: torch.Tensor,
-    activation_scale: torch.Tensor | None = None,
-) -> torch.Tensor:
-    if activation_scale is None:
-        x, activation_scale = dynamic_mx_quant(x)
+def _grouped_mm(x: torch.Tensor, weight: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
     return torch_npu.npu_grouped_matmul(
         x=[x],
         weight=[weight],
-        scale=[scale],
-        per_token_scale=[activation_scale],
         split_item=2,
         group_type=0,
         group_list=groups,
         group_list_type=0,
         output_dtype=torch.bfloat16,
-        per_token_scale_dtype=E8M0,
-        scale_dtype=E8M0,
-        x_dtype=torch.float8_e4m3fn,
-        weight_dtype=torch.float8_e4m3fn,
     )[0]
 
 
-class _MoE(nn.Module):
+class Glm54MoE(nn.Module):
     def __init__(self, cfg: dict, device: torch.device, rank: int, size: int) -> None:
         super().__init__()
         self.device = device
@@ -238,78 +191,40 @@ class _MoE(nn.Module):
         self.start = (self.ep_rank if self.ep_size > 1 else rank) * self.local
         self.topk = cfg["num_experts_per_tok"]
         self.routed_scale = cfg["routed_scaling_factor"]
-        self.shared = _DenseMLP(device)
+        self.shared = Glm54MLP(device)
         self.shared_ep_across_tp_groups = cfg.get("prefill_cp", False) or cfg.get("reference_tp8", False)
         self.owner_count = (
             cfg.get("local_tp_size", size) if self.cross_dp_ep or self.shared_ep_across_tp_groups else self.ep_size
         )
-        self.fused_swiglu = cfg.get("fused_swiglu", False)
-        self.fused_expert_gmm1 = cfg.get("fused_expert_gmm1", False)
         self.owner_routing = cfg.get("owner_routing", False)
-        self.shared.fused_swiglu = self.fused_swiglu
         self.shared.projection_parts = cfg.get("tp_projection_parts", 1)
         self._shared_stream = (
             shared_expert_stream(device)
             if cfg.get("shared_expert_overlap", False) and device.type == "npu" and self.ep_size > 1
             else None
         )
-        for name in ("gate", "correction", "w13", "s13", "w2", "s2"):
+        for name in ("gate", "correction", "w13", "w2"):
             self.register_buffer(name, None)
 
-    def load(self, ckpt: _Checkpoint, name: str, rank: int, size: int) -> None:
+    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int) -> None:
         self.gate = ckpt.get(name + "gate.weight").to(self.device, torch.float32)
         self.correction = ckpt.get(name + "gate.e_score_correction_bias").to(self.device, torch.float32)
         shared_size = self.owner_count if self.shared_ep_across_tp_groups else size
         self.shared.load(ckpt, name + "shared_experts.", rank % shared_size, shared_size)
-        gate_up, gate_up_scales, down, down_scales = [], [], [], []
-        for expert in range(self.start, self.start + self.local):
-            prefix = f"{name}experts.{expert}."
-            gate, gate_scale = ckpt.mx(prefix + "gate_proj")
-            up, up_scale = ckpt.mx(prefix + "up_proj")
-            weight, scale = ckpt.mx(prefix + "down_proj")
-            gate_up.append(torch.cat((gate.view(torch.uint8), up.view(torch.uint8)), dim=0))
-            gate_up_scales.append(torch.cat((gate_scale, up_scale), dim=0))
-            down.append(weight.view(torch.uint8))
-            down_scales.append(scale)
-        self.w13, self.s13 = self._pack(gate_up, gate_up_scales)
-        self.w2, self.s2 = self._pack(down, down_scales)
-        if self.fused_expert_gmm1:
-            self.w13 = format_cast_nz(self.w13.contiguous(), customize_dtype=torch.float8_e4m3fn)
-            self.s13 = self.s13.contiguous()
-
-    def _pack(self, weights: list[torch.Tensor], scales: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        weight = torch.stack(weights).view(torch.float8_e4m3fn).to(self.device).transpose(1, 2)
-        scale = torch.stack(scales).to(self.device)
-        return weight, scale.reshape(*scale.shape[:2], -1, 2).transpose(1, 2)
+        for i in range(self.local):
+            prefix = f"{name}experts.{self.start + i}."
+            gate = ckpt.projection(prefix + "gate_proj")
+            width, hidden = gate.shape
+            if i == 0:
+                self.w13 = torch.empty((self.local, hidden, 2 * width), dtype=torch.bfloat16, device=self.device)
+                self.w2 = torch.empty((self.local, width, hidden), dtype=torch.bfloat16, device=self.device)
+            up = ckpt.projection(prefix + "up_proj")
+            self.w13[i].copy_(torch.cat((gate, up)).T.contiguous())
+            self.w2[i].copy_(ckpt.projection(prefix + "down_proj").T.contiguous())
 
     def _experts_forward(self, expanded: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
-        if self.fused_expert_gmm1:
-            codes, scales = self._fused_gmm1_act_quant(expanded, groups)
-            return _grouped_mm(codes, self.w2, self.s2, groups, scales)
-        gate_up = _grouped_mm(expanded, self.w13, self.s13, groups)
-        if self.fused_swiglu:
-            codes, scales = _swiglu_mx_quant(gate_up)
-            return _grouped_mm(codes, self.w2, self.s2, groups, scales)
-        gate, up = gate_up.chunk(2, dim=-1)
-        return _grouped_mm((F.silu(gate) * up).contiguous(), self.w2, self.s2, groups)
-
-    def _fused_gmm1_act_quant(self, expanded: torch.Tensor, groups: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        x, x_scale = dynamic_mx_quant(expanded.contiguous())
-        codes, scales = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
-            x=x,
-            weight=[self.w13],
-            weight_scale=[self.s13],
-            x_scale=x_scale,
-            group_list=groups,
-            group_list_type=0,
-            dequant_mode=2,
-            dequant_dtype=torch.float32,
-            quant_mode=2,
-            quant_dtype=torch.float8_e4m3fn,
-            weight_scale_dtype=E8M0,
-            x_scale_dtype=E8M0,
-        )
-        return codes, scales.view(torch.uint8).reshape(codes.shape[0], -1, 2)
+        gate_up = _grouped_mm(expanded, self.w13, groups)
+        return _grouped_mm(torch_npu.npu_swiglu(gate_up, dim=-1), self.w2, groups)
 
     def _dispatch_experts(
         self,
@@ -411,7 +326,6 @@ class _MoE(nn.Module):
                     F.pad(indices, (0, 0, 0, padded_rows - original_rows)),
                     F.pad(weights, (0, 0, 0, padded_rows - original_rows)),
                 )
-        # A5 MC2 sizes the window for the worst-case expert fan-out.
         # Leave headroom for communication bookkeeping and alignment.
         hidden = x.shape[-1]
         bytes_per_token = ((2 * hidden + 512) * self.experts + 2 * hidden * self.topk) * 2
@@ -503,7 +417,7 @@ class _MoE(nn.Module):
 
 
 @dataclass(frozen=True)
-class _RequestRows:
+class RequestRows:
     start: int
     stop: int
     slots: torch.Tensor | None
@@ -523,7 +437,7 @@ def _block_table(metadata: AttentionMetadata) -> torch.Tensor:
 
 
 @dataclass(frozen=True)
-class _ShardedKvBatch:
+class ShardedKvBatch:
     layout: KVShardLayout
     pages: torch.Tensor
     compact_table: torch.Tensor
@@ -538,7 +452,7 @@ class _ShardedKvBatch:
     @classmethod
     def build(
         cls, metadata: AttentionMetadata, layout: KVShardLayout, *, preserve_local_kv: bool = False
-    ) -> _ShardedKvBatch:
+    ) -> ShardedKvBatch:
         if in_acl_graph():
             return cls._build_graph(metadata, layout, preserve_local_kv=preserve_local_kv)
         table = _block_table(metadata)
@@ -569,7 +483,7 @@ class _ShardedKvBatch:
     @classmethod
     def _build_graph(
         cls, metadata: AttentionMetadata, layout: KVShardLayout, *, preserve_local_kv: bool
-    ) -> _ShardedKvBatch:
+    ) -> ShardedKvBatch:
         table = _block_table(metadata)
         slots = metadata.slot_mapping.flatten().long()
         rows = torch.arange(slots.numel(), device=slots.device)
@@ -649,8 +563,8 @@ def _request_rows(
     device: torch.device,
     *,
     device_lengths: bool = False,
-    sharded_kv: _ShardedKvBatch | None = None,
-) -> list[_RequestRows]:
+    sharded_kv: ShardedKvBatch | None = None,
+) -> list[RequestRows]:
     if sharded_kv is None:
         slot_table = index_table = _block_table(metadata)
     else:
@@ -676,7 +590,7 @@ def _request_rows(
         width = min(window, length)
         window_indices = causal_ends[:, None] - width + torch.arange(width, device=device)
         requests.append(
-            _RequestRows(
+            RequestRows(
                 start,
                 end,
                 slots,
@@ -689,7 +603,7 @@ def _request_rows(
     return requests
 
 
-def _pcp_request_rows(requests: list[_RequestRows], context: CpContext) -> list[_RequestRows]:
+def _pcp_request_rows(requests: list[RequestRows], context: CpContext) -> list[RequestRows]:
     segments = []
     offset = 0
     for request in requests:
@@ -718,14 +632,14 @@ def _pcp_request_rows(requests: list[_RequestRows], context: CpContext) -> list[
     return segments
 
 
-def _graph_decode_rows(metadata: AttentionMetadata, page_size: int, window: int) -> list[_RequestRows]:
+def _graph_decode_rows(metadata: AttentionMetadata, page_size: int, window: int) -> list[RequestRows]:
     table = metadata.block_table
     lengths = metadata.kv_seq_lens[:, None]
     width = min(window, table.shape[1] * page_size)
     window_positions = (lengths - window).clamp_min(0) + torch.arange(width, device=table.device)
     window_positions = torch.where(window_positions < lengths, window_positions, -1)
     return [
-        _RequestRows(row, row + 1, None, lengths[row], window_positions[row : row + 1], table[row : row + 1], False)
+        RequestRows(row, row + 1, None, lengths[row], window_positions[row : row + 1], table[row : row + 1], False)
         for row in range(table.shape[0])
     ]
 
@@ -737,8 +651,8 @@ def _decode_requests(
     device: torch.device,
     *,
     device_lengths: bool = False,
-    sharded_kv: _ShardedKvBatch | None = None,
-) -> tuple[list[_RequestRows], torch.Tensor]:
+    sharded_kv: ShardedKvBatch | None = None,
+) -> tuple[list[RequestRows], torch.Tensor]:
     slots = metadata.slot_mapping.flatten().long()
     if not in_acl_graph():
         return _request_rows(
@@ -791,7 +705,7 @@ def _ordered_topk(scores: torch.Tensor, causal_ends: torch.Tensor, k: int) -> to
     return indices.masked_fill(indices == width, -1).long()
 
 
-class _Indexer(nn.Module):
+class Glm54Indexer(nn.Module):
     def __init__(self, cfg: dict, device: torch.device, rope_dim: int) -> None:
         super().__init__()
         self.heads = cfg["index_n_heads"]
@@ -801,12 +715,12 @@ class _Indexer(nn.Module):
         self.ordered_topk = cfg.get("ordered_topk", False)
         self.reuse_mtp_topk = cfg.get("reuse_mtp_topk", False)
         self.rope_dim = rope_dim
-        self.query = _MxLinear(device)
-        self.key = _MxLinear(device)
+        self.query = Glm54Linear(device)
+        self.key = Glm54Linear(device)
         self.norm = nn.LayerNorm(self.dim, eps=1e-6, device=device, dtype=torch.float32)
         self.score = nn.Linear(cfg["hidden_size"], self.heads, bias=False, device=device, dtype=torch.float32)
 
-    def load(self, ckpt: _Checkpoint, name: str) -> None:
+    def load(self, ckpt: Glm54Checkpoint, name: str) -> None:
         self.query.load(ckpt, name + "wq_b", 0, 1)
         self.key.load(ckpt, name + "wk", 0, 1)
         self.norm.weight.copy_(ckpt.get(name + "k_norm.weight"))
@@ -825,9 +739,9 @@ class _Indexer(nn.Module):
         sin: torch.Tensor,
         cache: torch.Tensor,
         slots: torch.Tensor,
-        requests: list[_RequestRows],
+        requests: list[RequestRows],
         pcp: CpContext | None = None,
-        sharded_kv: _ShardedKvBatch | None = None,
+        sharded_kv: ShardedKvBatch | None = None,
     ) -> list[torch.Tensor]:
         # Maintain the index cache even when the current request takes the short-context shortcut.
         key = self.key(x)
@@ -922,16 +836,6 @@ class _Indexer(nn.Module):
         return indices.reshape(q.shape[0], self.topk).long()
 
 
-def _attention_linear(layer: _MxLinear, x: torch.Tensor) -> torch.Tensor:
-    """Dequantize MXFP8 weights to BF16 for eager attention projections."""
-    if layer.scale is None or in_acl_graph():
-        return layer(x)
-    exponent = layer.scale.permute(0, 2, 1).reshape(-1, layer.scale.shape[-2]).float() - 127
-    blocked = layer.weight.contiguous().float().reshape(exponent.shape[0], 32, exponent.shape[1])
-    weight = (blocked * torch.exp2(exponent).unsqueeze(1)).flatten(0, 1).to(torch.bfloat16)
-    return x.to(torch.bfloat16) @ weight
-
-
 def _gather_bank(
     storage: tuple[torch.Tensor, torch.Tensor],
     slots: torch.Tensor,
@@ -981,7 +885,7 @@ def _decode_paged_banks(
     q: torch.Tensor,
     stored: tuple[torch.Tensor, torch.Tensor],
     prefix: tuple[torch.Tensor, torch.Tensor],
-    requests: list[_RequestRows],
+    requests: list[RequestRows],
     topk: list[torch.Tensor],
     later_cycle: bool,
     latent_dim: int,
@@ -1043,7 +947,7 @@ def _attend(
     q: torch.Tensor,
     stored: tuple[torch.Tensor, torch.Tensor],
     prefix: tuple[torch.Tensor, torch.Tensor],
-    requests: list[_RequestRows],
+    requests: list[RequestRows],
     topk: list[torch.Tensor],
     later_cycle: bool,
     latent_dim: int,
@@ -1091,9 +995,8 @@ def _attend(
     return torch.cat(output)
 
 
-class _Mla(Attention):
+class Glm54MlaAttention(Attention):
     def __init__(self, cfg: dict, layer_id: int, device: torch.device, size: int) -> None:
-        self.shared_mx_prolog = cfg.get("shared_mx_prolog", False)
         self.index_topk = cfg["index_topk"]
         self.projection_parts = cfg.get("tp_projection_parts", 1)
         self.projection_part = cfg.get("cp_rank", 0)
@@ -1112,32 +1015,27 @@ class _Mla(Attention):
             layer_id=layer_id,
         )
         self.device = device
-        self.q_a = _MxLinear(device)
-        self.q_b = _MxLinear(device)
-        self.kv_a = _MxLinear(device)
-        self.out = _MxLinear(device, scale_alg=int(cfg.get("o_proj_ceil", False)))
+        self.qkv_a = Glm54Linear(device)
+        self.q_b = Glm54Linear(device)
+        self.out = Glm54Linear(device)
         self.q_norm = nn.RMSNorm(self.q_rank, eps=cfg["rms_norm_eps"], device=device, dtype=torch.bfloat16)
         self.kv_norm = nn.RMSNorm(self.latent, eps=cfg["rms_norm_eps"], device=device, dtype=torch.bfloat16)
-        self.indexer = _Indexer(cfg, device, self.rope) if cfg["indexer_types"][layer_id] == "full" else None
+        self.indexer = Glm54Indexer(cfg, device, self.rope) if cfg["indexer_types"][layer_id] == "full" else None
         self.register_buffer("w_uk", None)
         self.register_buffer("w_uv", None)
 
-    def load(self, ckpt: _Checkpoint, name: str, rank: int, size: int) -> None:
-        self.q_a.load(ckpt, name + "q_a_proj", rank, size)
+    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int) -> None:
+        self.qkv_a.weight = torch.cat(
+            (ckpt.projection(name + "q_a_proj"), ckpt.projection(name + "kv_a_proj_with_mqa"))
+        ).to(self.device)
         self.q_b.load(ckpt, name + "q_b_proj", rank, size, 0)
-        self.kv_a.load(ckpt, name + "kv_a_proj_with_mqa", rank, size)
         self.out.load(ckpt, name + "o_proj", rank, size, 1)
         self.q_norm.weight.copy_(ckpt.get(name + "q_a_layernorm.weight"))
         self.kv_norm.weight.copy_(ckpt.get(name + "kv_a_layernorm.weight"))
-        # Absorb the KV expansion into query and output projections. This one
-        # projection is represented in BF16 so both cycles share a latent cache.
-        weight, scale = ckpt.mx(name + "kv_b_proj")
-        weight = weight.chunk(size, dim=0)[rank]
-        scale = scale.chunk(size, dim=0)[rank]
-        values = weight.float().reshape(weight.shape[0], -1, 32)
-        values = values * torch.exp2(scale.float().unsqueeze(-1) - 127)
-        values = values.reshape(self.heads, self.nope + self.v_dim, self.latent)
-        key, value = values.to(torch.bfloat16).to(self.device).split((self.nope, self.v_dim), dim=1)
+        values = ckpt.projection(name + "kv_b_proj", rank, size).reshape(
+            self.heads, self.nope + self.v_dim, self.latent
+        )
+        key, value = values.to(self.device).split((self.nope, self.v_dim), dim=1)
         self.w_uk = key.contiguous()
         self.w_uv = value.transpose(1, 2).contiguous()
         if self.indexer is not None:
@@ -1151,19 +1049,14 @@ class _Mla(Attention):
         slots: torch.Tensor,
         cache: LayerCache,
         source: LayerCache | None,
-        requests: list[_RequestRows],
+        requests: list[RequestRows],
         topk: list[torch.Tensor] | None,
         pcp: CpContext | None = None,
-        sharded_kv: _ShardedKvBatch | None = None,
+        sharded_kv: ShardedKvBatch | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        if self.shared_mx_prolog and in_acl_graph():
-            codes, scales = dynamic_mx_quant(x.contiguous())
-            q_c = self.q_norm(self.q_a.forward_quantized(codes, scales))
-            kv = self.kv_a.forward_quantized(codes, scales)
-        else:
-            q_c = self.q_norm(_attention_linear(self.q_a, x))
-            kv = _attention_linear(self.kv_a, x)
-        q = _attention_linear(self.q_b, q_c).view(-1, self.heads, self.nope + self.rope)
+        query, kv = self.qkv_a(x).split((self.q_rank, self.latent + self.rope), dim=-1)
+        q_c = self.q_norm(query)
+        q = self.q_b(q_c).view(-1, self.heads, self.nope + self.rope)
         q_nope, q_rope = q.split((self.nope, self.rope), dim=-1)
         q_rope = _rope(q_rope, cos, sin)
         k_c, k_rope = kv.split((self.latent, self.rope), dim=-1)
@@ -1230,7 +1123,7 @@ class _Mla(Attention):
     def _project_rows(self, v: torch.Tensor, pcp: CpContext | None) -> torch.Tensor:
         v = v.reshape(-1, self.heads * self.v_dim)
         projected = (
-            _attention_linear(self.out, v).unsqueeze(0)
+            self.out(v).unsqueeze(0)
             if self.projection_parts == 1
             else self.out.forward_partials(v, self.projection_parts)
         )
@@ -1252,7 +1145,7 @@ def _tp_sum_in_rank_order(partial: torch.Tensor, size: int) -> torch.Tensor:
     return result
 
 
-class _DecoderLayer(nn.Module):
+class Glm54DecoderLayer(nn.Module):
     def __init__(self, cfg: dict, layer_id: int, device: torch.device, rank: int, size: int) -> None:
         super().__init__()
         self.size = size
@@ -1264,25 +1157,27 @@ class _DecoderLayer(nn.Module):
         self.projection_parts = cfg.get("tp_projection_parts", 1)
         self.fused_residual_norm = cfg.get("fused_residual_norm", False)
         self.ordered_ffn_reduce = cfg.get("ordered_ffn_reduce", False)
-        self.attn = _Mla(cfg, layer_id, device, self.local_tp_size)
+        self.attn = Glm54MlaAttention(cfg, layer_id, device, self.local_tp_size)
         norm_args = dict(eps=cfg["rms_norm_eps"], device=device, dtype=torch.bfloat16)
         self.input_norm = nn.RMSNorm(cfg["hidden_size"], **norm_args)
-        self.post_norm = nn.RMSNorm(cfg["hidden_size"], **norm_args)
-        self.mlp = _MoE(cfg, device, rank, size) if cfg["mlp_layer_types"][layer_id] == "sparse" else _DenseMLP(device)
-        if isinstance(self.mlp, _DenseMLP):
-            self.mlp.fused_swiglu = cfg.get("fused_swiglu", False)
+        post_norm = RMSNorm if self.size > 1 else nn.RMSNorm
+        self.post_norm = post_norm(cfg["hidden_size"], **norm_args)
+        self.mlp = (
+            Glm54MoE(cfg, device, rank, size) if cfg["mlp_layer_types"][layer_id] == "sparse" else Glm54MLP(device)
+        )
+        if isinstance(self.mlp, Glm54MLP):
             self.mlp.projection_parts = self.projection_parts
             self.mlp.return_partials = self.projection_parts > 1
         self.first_projection_rank = rank * self.projection_parts
         self.projection_part = cfg.get("cp_rank", 0)
 
-    def load(self, ckpt: _Checkpoint, name: str, rank: int, size: int) -> None:
+    def load(self, ckpt: Glm54Checkpoint, name: str, rank: int, size: int) -> None:
         self.input_norm.weight.copy_(ckpt.get(name + "input_layernorm.weight"))
         self.post_norm.weight.copy_(ckpt.get(name + "post_attention_layernorm.weight"))
         attention_size = self.local_tp_size
         attention_rank = rank % attention_size
         self.attn.load(ckpt, name + "self_attn.", attention_rank, attention_size)
-        if isinstance(self.mlp, _DenseMLP):
+        if isinstance(self.mlp, Glm54MLP):
             self.mlp.load(ckpt, name + "mlp.", attention_rank, attention_size)
         else:
             self.mlp.load(ckpt, name + "mlp.", rank, size)
@@ -1295,10 +1190,10 @@ class _DecoderLayer(nn.Module):
         slots: torch.Tensor,
         cache: LayerCache,
         source: LayerCache | None,
-        requests: list[_RequestRows],
+        requests: list[RequestRows],
         topk: list[torch.Tensor] | None,
         pcp: CpContext | None = None,
-        sharded_kv: _ShardedKvBatch | None = None,
+        sharded_kv: ShardedKvBatch | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         attn, topk = self.attn(self.input_norm(x), cos, sin, slots, cache, source, requests, topk, pcp, sharded_kv)
         projection_parts = getattr(self, "projection_parts", 1)
@@ -1311,8 +1206,6 @@ class _DecoderLayer(nn.Module):
                 f"spans={[(rows.start, rows.stop) for rows in requests]})"
             )
         if getattr(self, "fused_residual_norm", False) and self.size > 1:
-            from xllm.python.kernels_npu.triton.rms_norm import tp_add_rms_norm
-
             if paired:
                 partials = _gather_paired_tp(attn, 0, self.local_tp_size)
             elif self.shared_ep_across_tp_groups:
@@ -1321,7 +1214,7 @@ class _DecoderLayer(nn.Module):
                 )
             else:
                 partials = distributed.tp_all_gather(attn, dim=0, world_size=self.size)
-            normalized, x = tp_add_rms_norm(partials, x, self.post_norm.weight, self.post_norm.eps)
+            normalized, x = self.post_norm.forward_tp(partials, x)
         else:
             projection_parts = getattr(self, "projection_parts", 1)
             if projection_parts > 1 and not paired:
@@ -1335,21 +1228,21 @@ class _DecoderLayer(nn.Module):
                 distributed.tp_all_reduce(attn)
             x = x + (attn.to(x.dtype) if projection_parts > 1 else attn)
             normalized = self.post_norm(x)
-        replicated_moe = pcp is not None and isinstance(self.mlp, _MoE)
+        replicated_moe = pcp is not None and isinstance(self.mlp, Glm54MoE)
         # Keep expert token ownership and reduction identical to decode.
         # Dense MLPs use the same local token shard as attention.
         if replicated_moe:
             normalized = cp_merge_rows(normalized, pcp)
         if paired:
             lane = self.first_projection_rank + self.projection_part
-            if isinstance(self.mlp, _DenseMLP):
+            if isinstance(self.mlp, Glm54MLP):
                 ffn = self.mlp(normalized, self.projection_part)
             else:
                 ffn = self.mlp.forward_paired(normalized, lane, self.projection_part)
             partials = _gather_paired_tp(ffn, 0, self.local_tp_size).reshape(-1, *x.shape)
             return x + _sum_from_local_rank(partials, lane).to(x.dtype), topk
         ffn = self.mlp(normalized)
-        if self.shared_ep_across_tp_groups and isinstance(self.mlp, _DenseMLP):
+        if self.shared_ep_across_tp_groups and isinstance(self.mlp, Glm54MLP):
             if self.projection_parts == 1:
                 distributed.all_reduce_(ffn, self.local_tp_group)
             else:
@@ -1392,7 +1285,7 @@ def _mrope_axes(sections: list[int], rotary_dim: int) -> list[int]:
     return axes
 
 
-class _Glm54Model(nn.Module):
+class Glm54Model(nn.Module):
     restores_aux_hidden_under_cp = True
     acl_graph_requires_host_kv_lengths = True
     acl_graph_replica_local = True
@@ -1404,14 +1297,16 @@ class _Glm54Model(nn.Module):
         self.acl_graph_replica_local = not self.cross_dp_ep
         self.index_topk = cfg["index_topk"]
         self.graph_native_topk = cfg.get("native_topk", False) and not cfg.get("ordered_topk", False)
-        self.layout = _Layout(
+        self.layout = Glm54Layout(
             *(cfg["loop_" + key] for key in ("prelude_layers", "layers", "cycles", "coda_layers", "swa_window"))
         )
         hidden = cfg["hidden_size"]
         self.embed_tokens = HiddenParallelEmbedding(
             cfg["vocab_size"], hidden // size, size, dtype=torch.bfloat16, device=device
         )
-        self.layers = nn.ModuleList(_DecoderLayer(cfg, i, device, rank, size) for i in range(cfg["num_hidden_layers"]))
+        self.layers = nn.ModuleList(
+            Glm54DecoderLayer(cfg, i, device, rank, size) for i in range(cfg["num_hidden_layers"])
+        )
         self.kv_split_size = cfg["kv_split_size"]
         self.acl_graph_sharded_kv = self.kv_split_size > 1
         self.cp_rank = cfg["cp_rank"]
@@ -1472,7 +1367,7 @@ class _Glm54Model(nn.Module):
                 )
                 for physical in order:
                     mlp = self.layers[physical].mlp
-                    if isinstance(mlp, _MoE):
+                    if isinstance(mlp, Glm54MoE):
                         mlp._forward_ep(hidden, None)
             return self.norm.weight.new_zeros((input_ids.numel(), self.norm.weight.numel()))
         caches = context.layer_caches
@@ -1500,7 +1395,7 @@ class _Glm54Model(nn.Module):
         cos, sin = angles.cos().to(x.dtype).unsqueeze(1), angles.sin().to(x.dtype).unsqueeze(1)
         page_size = caches[0].key.shape[1]
         sharded_kv = (
-            _ShardedKvBatch.build(
+            ShardedKvBatch.build(
                 context.metadata,
                 KVShardLayout(page_size, self.kv_split_size, self.cp_rank),
                 preserve_local_kv=pcp is None and self.layers[0].projection_parts > 1,
@@ -1602,22 +1497,19 @@ def _loop_config(config: dict) -> tuple[dict, torch.device, int, int]:
         raise ValueError("GLM-5.4 EP must cover one TP replica or all DP replicas")
     if cfg["n_routed_experts"] % cfg["ep_size"]:
         raise ValueError("GLM-5.4 experts must divide evenly across EP ranks")
-    if current_platform.get_ascend_soc_generation() != "a5":
-        raise ValueError("GLM-5.4 requires Ascend A5")
+    if (
+        "910_93" not in torch.npu.get_device_name(device)
+        and current_platform.get_ascend_soc_generation(resolve_ambiguous=True) != "a3"
+    ):
+        raise ValueError("GLM-5.4 requires Ascend A3")
     quant = root.get("quantization_config")
-    if E8M0 is None or not quant or quant.get("quant_method") != "mxfp8":
-        raise ValueError("GLM-5.4 requires MXFP8 weights")
     cfg.update(
-        fused_swiglu=True,
-        fused_expert_gmm1=False,
         fused_residual_norm=True,
         ordered_ffn_reduce=False,
-        o_proj_ceil=True,
         native_topk=True,
         ordered_topk=False,
         shared_expert_overlap=True,
         draft_graph=bool(config.get("enable_graph", False)),
-        shared_mx_prolog=True,
         owner_routing=True,
         first_draft_prelaunch=(
             dp_size == 1
@@ -1625,13 +1517,18 @@ def _loop_config(config: dict) -> tuple[dict, torch.device, int, int]:
             and bool(config.get("enable_schedule_overlap", False))
         ),
     )
-    if (quant["quant_method"], quant["fmt"], quant["scale_fmt"], quant["weight_block_size"]) != (
+    if quant and (
+        quant.get("quant_method"),
+        quant.get("fmt"),
+        quant.get("scale_fmt"),
+        quant.get("weight_block_size"),
+    ) != (
         "mxfp8",
         "e4m3",
         "ue8m0",
         [1, 32],
     ):
-        raise ValueError("GLM-5.4 requires [1,32] E4M3/UE8M0 MXFP8 weights")
+        raise ValueError("GLM-5.4 requires BF16 or [1,32] E4M3/UE8M0 MXFP8 weights")
     if config.get("is_multimodal") and any(
         config.get(key) for key in ("enable_graph", "enable_disagg_pd", "num_speculative_tokens")
     ):
@@ -1676,13 +1573,13 @@ def _loop_config(config: dict) -> tuple[dict, torch.device, int, int]:
     return cfg, device, rank, size
 
 
-class _LocalColumnParallelLinear(ColumnParallelLinear):
+class LocalColumnParallelLinear(ColumnParallelLinear):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         output = F.linear(x, self.weight, self.bias)
         return distributed.all_gather(output, dim=-1, world_size=self.tp_size, group_name="local_tp")
 
 
-class _PairedColumnParallelLinear(ColumnParallelLinear):
+class PairedColumnParallelLinear(ColumnParallelLinear):
     projection_part: int
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1695,13 +1592,13 @@ class Glm54ForCausalLM(PyModelBase):
         super().__init__()
         config = {**config, **parallel_config, "device": device}
         cfg, self.device, self.rank, self.size = _loop_config(config)
-        self.model = _Glm54Model(cfg, self.device, self.rank, self.size)
+        self.model = Glm54Model(cfg, self.device, self.rank, self.size)
         self.local_head = cfg.get("reference_tp8", False) and not cfg["prefill_cp"]
         head_size = self.size // 2 if self.local_head else self.size
         if cfg.get("tp_projection_parts", 1) > 1:
-            head_type = _PairedColumnParallelLinear
+            head_type = PairedColumnParallelLinear
         else:
-            head_type = _LocalColumnParallelLinear if self.local_head else ColumnParallelLinear
+            head_type = LocalColumnParallelLinear if self.local_head else ColumnParallelLinear
         self.lm_head = head_type(
             cfg["hidden_size"],
             cfg["vocab_size"] // head_size,
@@ -1711,13 +1608,13 @@ class Glm54ForCausalLM(PyModelBase):
             device=self.device,
         )
 
-        if isinstance(self.lm_head, _PairedColumnParallelLinear):
+        if isinstance(self.lm_head, PairedColumnParallelLinear):
             self.lm_head.projection_part = cfg["cp_rank"]
 
     @torch.no_grad()
-    def load_weights(self, state_dicts: list[_NamedStateDict]) -> None:
+    def load_weights(self, state_dicts: list[NamedStateDict]) -> None:
         tp_rank, tp_size = self.rank, self.size
-        ckpt = _Checkpoint(state_dicts)
+        ckpt = Glm54Checkpoint(state_dicts)
         prefix = "model.language_model."
         self.model.embed_tokens.weight.copy_(ckpt.get(prefix + "embed_tokens.weight").chunk(tp_size, 1)[tp_rank])
         head_size = tp_size // 2 if self.local_head else tp_size
@@ -1732,7 +1629,61 @@ class Glm54ForCausalLM(PyModelBase):
                 logger.info(f"GLM-5.4 loaded {layer_id + 1}/{len(self.model.layers)} physical layers")
 
 
-class _Glm54MtpModel(nn.Module):
+class Glm54VLModel(Glm54ForCausalLM):
+    accepts_visual_masks = True
+
+    def __init__(self, config: dict, parallel_config: dict, device: torch.device) -> None:
+        from xllm.python.models.glm5_next_vl import Glm5NextVisionConfig, Glm5NextVisionModel
+
+        root = json.loads((Path(config["model_path"]) / "config.json").read_text())
+        vision, text = root["vision_config"], root["text_config"]
+        if not text["rope_parameters"].get("mrope_section"):
+            raise ValueError("GLM-5.4 vision requires mRoPE sections")
+        if vision["out_hidden_size"] != text["hidden_size"]:
+            raise ValueError("Vision projection must match the language model hidden size")
+        super().__init__({**config, "is_multimodal": True}, parallel_config, device)
+        cfg = Glm5NextVisionConfig.from_dict(vision, parallel_config)
+        cfg.attention_bias = vision["attention_bias"]
+        cfg.swiglu_limit = None
+        self.vision_model = Glm5NextVisionModel(cfg)
+        frequencies = self.vision_model.rotary_pos_emb.inv_freq
+        self.vision_model.to(device=device, dtype=torch.bfloat16)
+        self.vision_model.rotary_pos_emb.inv_freq = frequencies.to(device=device)
+
+    def encode(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        return self.vision_model(pixel_values.to(dtype=torch.bfloat16), grid_thw)
+
+    def get_input_embeddings(
+        self,
+        input_ids: torch.Tensor,
+        image_embeds: torch.Tensor | None = None,
+        video_embeds: torch.Tensor | None = None,
+        *,
+        image_mask: torch.Tensor | None = None,
+        video_mask: torch.Tensor | None = None,
+    ) -> MultimodalEmbeddings:
+        hidden = self.model.embed_tokens(input_ids.flatten())
+        for rows, mask in ((image_embeds, image_mask), (video_embeds, video_mask)):
+            if mask is None:
+                if rows is not None:
+                    raise ValueError("Visual embeddings require scheduled masks")
+                continue
+            mask = mask.flatten()
+            if mask.numel() != hidden.shape[0] or mask.dtype != torch.bool:
+                raise ValueError("Expected one boolean visual mask entry per token")
+            if rows is not None:
+                if rows.ndim != 2 or rows.shape[1] != hidden.shape[1]:
+                    raise ValueError("Invalid visual embedding width")
+                hidden.masked_scatter_(mask[:, None], rows.to(hidden))
+        return MultimodalEmbeddings(hidden)
+
+    @torch.no_grad()
+    def load_weights(self, state_dicts: list[NamedStateDict]) -> None:
+        self.vision_model.load_weights(state_dicts)
+        super().load_weights(state_dicts)
+
+
+class Glm54MtpModel(nn.Module):
     # The draft reads and produces rows in global order, including during PCP prefill.
     restores_aux_hidden_under_cp = True
     acl_graph_requires_host_kv_lengths = True
@@ -1749,9 +1700,9 @@ class _Glm54MtpModel(nn.Module):
         local_head = cfg.get("reference_tp8", False) and not cfg["prefill_cp"]
         self.projection_size = size // 2 if local_head else size
         if cfg.get("tp_projection_parts", 1) > 1:
-            projection_type = _PairedColumnParallelLinear
+            projection_type = PairedColumnParallelLinear
         else:
-            projection_type = _LocalColumnParallelLinear if local_head else ColumnParallelLinear
+            projection_type = LocalColumnParallelLinear if local_head else ColumnParallelLinear
         self.eh_proj = projection_type(
             2 * hidden,
             hidden // self.projection_size,
@@ -1760,7 +1711,7 @@ class _Glm54MtpModel(nn.Module):
             dtype=torch.bfloat16,
             device=device,
         )
-        if isinstance(self.eh_proj, _PairedColumnParallelLinear):
+        if isinstance(self.eh_proj, PairedColumnParallelLinear):
             self.eh_proj.projection_part = cfg["cp_rank"]
         self.replica_local_dp = cfg["replica_local_dp"]
         self.cross_dp_ep = cfg.get("cross_dp_ep", False)
@@ -1780,7 +1731,7 @@ class _Glm54MtpModel(nn.Module):
             "indexer_types": ["full"],
             "reuse_mtp_topk": self.supports_mtp_topk_reuse,
         }
-        self.layer = _DecoderLayer(draft_cfg, 0, device, rank, size)
+        self.layer = Glm54DecoderLayer(draft_cfg, 0, device, rank, size)
         rope = cfg["qk_rope_head_dim"]
         theta = cfg["rope_parameters"]["rope_theta"]
         self.register_buffer(
@@ -1842,7 +1793,7 @@ class _Glm54MtpModel(nn.Module):
         metadata = context.metadata
         page_size = cache.key.shape[1]
         sharded_kv = (
-            _ShardedKvBatch.build(
+            ShardedKvBatch.build(
                 metadata,
                 KVShardLayout(page_size, self.kv_split_size, self.cp_rank),
                 preserve_local_kv=self.layer.projection_parts > 1,
@@ -1888,13 +1839,13 @@ class Glm54MtpForCausalLM(PyModelBase):
         config = {**config, **parallel_config, "device": device}
         cfg, device, rank, size = _loop_config(config)
         self.rank, self.size = rank, size
-        self.model = _Glm54MtpModel(cfg, device, rank, size)
+        self.model = Glm54MtpModel(cfg, device, rank, size)
         self.lm_head = None
 
     @torch.no_grad()
-    def load_weights(self, state_dicts: list[_NamedStateDict]) -> None:
+    def load_weights(self, state_dicts: list[NamedStateDict]) -> None:
         tp_rank, tp_size = self.rank, self.size
-        ckpt = _Checkpoint(state_dicts)
+        ckpt = Glm54Checkpoint(state_dicts)
         roots = ("model.language_model.layers.78.", "model.layers.78.", "model.layers.0.")
         layout = next(
             ((root, root) for root in roots if ckpt.has(root + "eh_proj.weight")),

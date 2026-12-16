@@ -207,7 +207,7 @@ def _register_builtin_models() -> None:
         "glm5_next_mtp",
     )
     _register_model_path(
-        "xllm.python.models.glm5_4_vl",
+        "xllm.python.models.glm5_4",
         "Glm54VLModel",
         "glm_loop_vl",
         "GlmLoopForConditionalGeneration",

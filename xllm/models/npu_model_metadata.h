@@ -21,7 +21,9 @@ limitations under the License.
 #include <unordered_set>
 #include <vector>
 
+#include "core/framework/config/model_config.h"
 #include "core/framework/multimodal/mposition.h"
+#include "models/llm/glm5_next.h"
 #include "models/model_registry.h"
 #include "processors/glm4v_image_processor.h"
 #include "processors/glm4v_prompt_processor.h"
@@ -57,6 +59,8 @@ REGISTER_MODEL_BACKEND(glm4_moe_lite, "llm");
 REGISTER_MODEL_BACKEND(glm4_moe_mtp, "llm");
 REGISTER_MODEL_BACKEND(glm4v, "vlm");
 REGISTER_MODEL_BACKEND(glm4v_moe, "vlm");
+REGISTER_MODEL_BACKEND(glm_loop, /*backend=*/"llm");
+REGISTER_MODEL_BACKEND(glm_loop_mtp, /*backend=*/"llm");
 REGISTER_MODEL_BACKEND(glm_moe_dsa, "llm");
 REGISTER_MODEL_BACKEND(glm_moe_dsa_mtp, "llm");
 REGISTER_MODEL_BACKEND(kimi_k2, "llm");
@@ -415,6 +419,53 @@ REGISTER_MODEL_ARGS(glm4_moe_mtp, [&] {
           std::unordered_set<int32_t>(args->eos_token_id_vec().begin(),
                                       args->eos_token_id_vec().end()));
 });
+
+namespace glm5_4_args {
+
+inline bool load_model_args(const JsonReader& json, ModelArgs* args) {
+  glm5_next_args::load_model_args(json, args);
+  const int32_t prelude =
+      json.value_or<int32_t>("text_config.loop_prelude_layers", -1);
+  const int32_t loop = json.value_or<int32_t>("text_config.loop_layers", -1);
+  const int32_t cycles = json.value_or<int32_t>("text_config.loop_cycles", -1);
+  const int32_t coda =
+      json.value_or<int32_t>("text_config.loop_coda_layers", -1);
+  CHECK_GE(prelude, 0);
+  CHECK_GT(loop, 0);
+  CHECK_GE(cycles, 2);
+  CHECK_GE(coda, 0);
+  CHECK_EQ(args->n_layers(), prelude + loop + coda);
+  auto& indexer_types = args->indexer_types();
+  CHECK_EQ(indexer_types.size(), static_cast<size_t>(args->n_layers()));
+  const int32_t extra = loop * (cycles - 1);
+  indexer_types.insert(
+      indexer_types.begin() + prelude + loop, extra, /*value=*/"shared");
+  SET_ARG(n_layers, args->n_layers() + extra);
+  SET_ARG(
+      layer_types,
+      std::vector<std::string>(args->n_layers(), /*value=*/"full_attention"));
+  SET_ARG(num_nextn_predict_layers, /*value=*/0);
+  if (ModelConfig::get_instance().backend() == "vlm") {
+    SET_ARG(rope_scaling_rope_type, /*value=*/"mrope");
+  }
+  return true;
+}
+
+inline bool load_mtp_model_args(const JsonReader& json, ModelArgs* args) {
+  glm5_next_args::load_model_args(json, args);
+  CHECK_EQ(args->n_layers(), 1);
+  CHECK_EQ(args->num_nextn_predict_layers(), 1);
+  SET_ARG(enable_mla, /*value=*/true);
+  SET_ARG(layer_types, std::vector<std::string>{"full_attention"});
+  SET_ARG(indexer_types, std::vector<std::string>{"full"});
+  SET_ARG(mlp_layer_types, std::vector<std::string>{"sparse"});
+  return true;
+}
+
+}  // namespace glm5_4_args
+
+REGISTER_MODEL_ARGS_LOADER(glm_loop, &glm5_4_args::load_model_args);
+REGISTER_MODEL_ARGS_LOADER(glm_loop_mtp, &glm5_4_args::load_mtp_model_args);
 
 REGISTER_MODEL_ARGS(
     glm_moe_dsa,
@@ -802,6 +853,7 @@ using Glm4vMultimodalProcessor = MultimodalProcessor<GLM4VPromptProcessor,
 REGISTER_MULTIMODAL_PROCESSOR(glm4v, Glm4vMultimodalProcessor);
 
 REGISTER_MPOSITION_GENERATOR(glm4v, xllm::Glm4VMPositionGenerator);
+REGISTER_MPOSITION_GENERATOR(glm_loop, xllm::Glm4VMPositionGenerator);
 
 REGISTER_MODEL_ARGS(glm4v, [&] {
   LOAD_ARG_OR(model_type, "model_type", "glm4v");

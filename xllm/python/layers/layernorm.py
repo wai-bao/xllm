@@ -48,6 +48,9 @@ class RMSNorm(nn.Module):
             return kernels.rms_norm(x, self.weight, self.eps)
         return kernels.fused_add_rms_norm(x, residual, self.weight, self.eps)
 
+    def forward_tp(self, partials: torch.Tensor, residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return kernels.tp_add_rms_norm(partials, residual, self.weight, self.eps)
+
 
 class GemmaRMSNorm(nn.Module):
     """Gemma-style RMSNorm used by Qwen3.5.
