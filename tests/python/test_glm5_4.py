@@ -35,7 +35,7 @@ def test_sharded_verify_merges_only_live_bank_values(monkeypatch: pytest.MonkeyP
         slot_mapping=torch.tensor([15, 4, -1]),
     )
     layout = glm5_4.KVShardLayout(physical_block_size=2, dcp_size=2, dcp_rank=0)
-    batch = glm5_4._ShardedKvBatch.build(metadata, layout, preserve_local_kv=True)
+    batch = glm5_4.ShardedKvBatch.build(metadata, layout, preserve_local_kv=True)
 
     def gather(tensor: torch.Tensor, **_: object) -> torch.Tensor:
         return torch.cat((tensor, tensor + 10), dim=0)
@@ -64,7 +64,7 @@ def test_moe_rounds_after_tp_reduction(monkeypatch: pytest.MonkeyPatch) -> None:
     from xllm.python.models import glm5_4
 
     cfg = {"n_routed_experts": 2, "num_experts_per_tok": 1, "routed_scaling_factor": 1.0}
-    moe = glm5_4._MoE(cfg, torch.device("cpu"), rank=0, size=2)
+    moe = glm5_4.Glm54MoE(cfg, torch.device("cpu"), rank=0, size=2)
     moe.gate = torch.zeros((2, 1))
     moe.correction = torch.tensor([1.0, 0.0])
     moe.shared = torch.nn.Identity()
@@ -90,5 +90,5 @@ def test_moe_rounds_after_tp_reduction(monkeypatch: pytest.MonkeyPatch) -> None:
         mlp=moe,
         post_norm=torch.nn.Identity(),
     )
-    result, _ = glm5_4._DecoderLayer.forward(layer, hidden, None, None, None, None, None, [], None)
+    result, _ = glm5_4.Glm54DecoderLayer.forward(layer, hidden, None, None, None, None, None, [], None)
     torch.testing.assert_close(result, torch.full_like(hidden, 1 + 2**-7), rtol=0, atol=0)
