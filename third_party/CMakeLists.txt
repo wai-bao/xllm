@@ -11,6 +11,13 @@ endif()
 set(BUILD_UNIT_TESTS OFF)
 add_subdirectory(Mooncake)
 
+# Keep each static gflags registry local to avoid duplicate glog flag registration.
+foreach(target mooncake_common transfer_engine mooncake_store ascend_transport ascend_allocator)
+  if(TARGET ${target})
+    target_link_options(${target} PRIVATE "LINKER:--exclude-libs,libglog.a:libgflags.a")
+  endif()
+endforeach()
+
 target_include_directories(mooncake_store PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/Mooncake/mooncake-transfer-engine/include
 )
