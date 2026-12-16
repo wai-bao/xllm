@@ -15,8 +15,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, fields
+from itertools import pairwise
 from math import gcd, lcm
 from typing import TYPE_CHECKING, Protocol, TypeGuard
 
@@ -641,6 +642,25 @@ def normalize_layer_caches(caches: Sequence[LayerCacheInput]) -> list[LayerCache
         slots.extend([None] * (len(_LAYER_CACHE_SLOTS) - len(slots)))
         normalized.append(LayerCache(*slots))
     return normalized
+
+
+def host_request_spans(metadata: AttentionMetadata) -> Iterator[tuple[tuple[int, int], int]]:
+    starts = metadata.q_cu_seq_lens
+    offsets = metadata.q_cu_seq_lens_host_values
+    if offsets and len(offsets) + 1 == starts.numel():
+        offsets = [0, *offsets]
+    elif not offsets or len(offsets) != starts.numel():
+        offsets = starts.tolist()
+    lengths = metadata.kv_seq_lens_host_values
+    if not lengths:
+        if metadata.kv_seq_lens is None:
+            raise ValueError("Missing KV lengths")
+        lengths = metadata.kv_seq_lens.tolist()
+    if lengths and len(lengths) == len(offsets) and lengths[0] == 0:
+        lengths = [end - start for start, end in pairwise(lengths)]
+    if len(lengths) + 1 != len(offsets):
+        raise ValueError("Expected one KV length per query span")
+    return zip(pairwise(offsets), lengths)
 
 
 class ExecutionMetadataSource(Protocol):

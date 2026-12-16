@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType, SimpleNamespace
+
 import pytest
 import torch
 
@@ -149,3 +152,37 @@ def test_indexer_page_bounds(split: int) -> None:
     padded = layout.expand_indexer_block_table(torch.tensor([[15, -1]], dtype=torch.int32))
     assert padded[0, :split].tolist() == list(range(15 * split, 16 * split))
     assert padded[0, split:].tolist() == [-1] * split
+
+
+def test_glm54_sharded_verify_merges_only_live_bank_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "torch_npu", sys.modules.get("torch_npu", ModuleType("torch_npu")))
+    from xllm.python import distributed
+    from xllm.python.attention.backend import LayerCache
+    from xllm.python.kernels_npu.sparse_attention import merge_mla_banks
+    from xllm.python.models.glm_loop import ShardedKvBatch
+
+    metadata = SimpleNamespace(
+        block_table=torch.tensor([[3, 8], [3, 1], [0, 0]], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([4, 5, 1]),
+        slot_mapping=torch.tensor([15, 4, -1]),
+    )
+    layout = KVShardLayout(physical_block_size=2, dcp_size=2, dcp_rank=0)
+    monkeypatch.setattr("xllm.python.models.glm_loop.in_acl_graph", lambda: True)
+    batch = ShardedKvBatch.build(metadata, layout, preserve_local_kv=True)
+
+    def gather(tensor: torch.Tensor, **_: object) -> torch.Tensor:
+        return torch.cat((tensor, tensor + 10), dim=0)
+
+    monkeypatch.setattr(distributed, "all_gather", gather)
+    bank = torch.arange(8).view(4, 2, 1, 1)
+    latent = torch.tensor([[100], [200], [300]])
+    key, rotary = batch.materialize(LayerCache(key=bank, value=bank + 50), (latent, latent + 50))
+    torch.testing.assert_close(key[[3, 11, 12], 0], torch.tensor([100, 100, 200]))
+    torch.testing.assert_close(rotary[[3, 11, 12], 0], torch.tensor([150, 150, 250]))
+
+    prefix = key[[3, 11, 16]].to(torch.bfloat16)
+    window = torch.tensor([[20.0], [float("nan")], [float("nan")]], dtype=prefix.dtype)
+    prefix_lse = torch.tensor([[3.0], [1.0], [0.0]]).log()
+    window_lse = torch.tensor([[0.0], [-torch.inf], [-torch.inf]])
+    merged = merge_mla_banks((prefix, prefix_lse), (window, window_lse))
+    torch.testing.assert_close(merged, torch.tensor([[80.0], [100.0], [0.0]], dtype=prefix.dtype))

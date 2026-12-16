@@ -18,6 +18,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/config/model_config.h"
 #include "models/llm/glm5_next.h"
 
 namespace xllm {
@@ -35,15 +36,17 @@ REGISTER_MODEL_ARGS(glm_loop, [&] {
   CHECK_GE(cycles, 2);
   CHECK_GE(coda, 0);
   CHECK_EQ(args->n_layers(), prelude + loop + coda);
-  auto indexer_types = args->indexer_types();
+  auto& indexer_types = args->indexer_types();
   CHECK_EQ(indexer_types.size(), static_cast<size_t>(args->n_layers()));
   const int32_t extra = loop * (cycles - 1);
   indexer_types.insert(indexer_types.begin() + prelude + loop, extra, "shared");
-  SET_ARG(indexer_types, indexer_types);
   SET_ARG(n_layers, args->n_layers() + extra);
   SET_ARG(layer_types,
           std::vector<std::string>(args->n_layers(), "full_attention"));
   SET_ARG(num_nextn_predict_layers, 0);
+  if (ModelConfig::get_instance().backend() == "vlm") {
+    SET_ARG(rope_scaling_rope_type, /*value=*/"mrope");
+  }
   // Fused preparation can produce invalid lengths before indexer replay.
   SET_ARG(force_torch_first_draft, true);
 });
@@ -52,6 +55,10 @@ REGISTER_MODEL_ARGS(glm_loop_mtp, [&] {
   glm5_next_args::load_model_args(json, args);
   CHECK_EQ(args->n_layers(), 1);
   CHECK_EQ(args->num_nextn_predict_layers(), 1);
+  SET_ARG(enable_mla, /*value=*/true);
+  SET_ARG(layer_types, std::vector<std::string>{"full_attention"});
+  SET_ARG(indexer_types, std::vector<std::string>{"full"});
+  SET_ARG(mlp_layer_types, std::vector<std::string>{"sparse"});
   // The exported draft config disables generic DSA sharing. Loop keeps the
   // first draft's selection across iterations, including short contexts.
   SET_ARG(index_share_for_mtp_iteration, true);

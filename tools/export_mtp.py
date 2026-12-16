@@ -64,7 +64,6 @@ _GLM5_NEXT_SHARED_MTP_KEYS = {
     "lm_head.weight": "lm_head.weight",
 }
 QWEN3_5_EXPORT_MODEL_TYPES = {name for name in MTP_ARCHITECTURES if name.startswith("qwen3_5")}
-QWEN3_5_MTP_PREFIXES = ("mtp.", "model.mtp.")
 QWEN3_5_EMBEDDING_KEYS = (
     "model.language_model.embed_tokens.weight",
     "language_model.model.embed_tokens.weight",
@@ -340,15 +339,14 @@ def update_quant_model_description(input_dir: str, output_dir: str, prefix: str,
 
 def save_params_and_index(params: dict[str, torch.Tensor], output_dir: str) -> None:
     """Save exported tensors and write a matching safetensors index."""
-    output_path = os.path.join(output_dir, "mtp_layer_parameters.safetensors")
+    filename = "mtp_layer_parameters.safetensors"
+    output_path = os.path.join(output_dir, filename)
     logger.info(f"Saving {len(params)} parameters to {output_path}")
     save_file(params, output_path)
 
     index_path = os.path.join(output_dir, "model.safetensors.index.json")
     logger.info(f"Updating safetensors index to {index_path}")
-    index_data = {"weight_map": {}}
-    for key in params:
-        index_data["weight_map"][key] = "mtp_layer_parameters.safetensors"
+    index_data = {"weight_map": dict.fromkeys(params, filename)}
     with open(index_path, "w") as f:
         json.dump(index_data, f, indent=4)
 
@@ -408,39 +406,26 @@ def export_mtp_layer_parameters(input_dir: str, output_dir: str, prefix: str, mo
             logger.exception(f"  Error processing {filename}")
             raise
 
-    if params:
-        new_params = {}
-        for key, w_tensor in params.items():
-            if "weight_scale_inv" in key and model_type in ["deepseek_v3", "deepseek_v32", "deepseek_v4"]:
-                weight_scale = w_tensor
-                weight_key = key.replace("weight_scale_inv", "weight")
-                if weight_key in params:
-                    weight = params[weight_key]
-                    weight = block_dequant(weight, weight_scale, [128, 128])
-                    new_params[weight_key] = weight
-            elif key not in new_params:
-                new_params[key] = params[key]
-        params = new_params
-        save_params_and_index(params, output_dir)
-    else:
-        logger.info("No matching parameters found.")
+    if not params:
         raise ValueError(f"No MTP layer parameters found with prefix '{prefix}'")
 
-
-def _get_qwen3_5_mtp_relative_key(key: str) -> str | None:
-    """Return key relative to the qwen3.5 MTP module when applicable."""
-    for prefix in QWEN3_5_MTP_PREFIXES:
-        if key.startswith(prefix):
-            return key[len(prefix) :]
-    return None
+    if model_type in {"deepseek_v3", "deepseek_v32", "deepseek_v4"}:
+        dequantized: dict[str, torch.Tensor] = {}
+        for key, tensor in params.items():
+            if "weight_scale_inv" not in key:
+                dequantized.setdefault(key, tensor)
+                continue
+            weight_key = key.replace("weight_scale_inv", "weight")
+            if weight_key in params:
+                dequantized[weight_key] = block_dequant(params[weight_key], tensor, [128, 128])
+        params = dequantized
+    save_params_and_index(params, output_dir)
 
 
 def export_qwen3_5_mtp_parameters(input_dir: str, output_dir: str, config: ConfigView) -> None:
     """Export Qwen3.5 MTP, shared embedding, and LM head parameters."""
     params: dict[str, torch.Tensor] = {}
     mtp_relative_keys: set[str] = set()
-    found_embedding = False
-    found_lm_head = False
 
     for filename in os.listdir(input_dir):
         if not filename.endswith(".safetensors"):
@@ -451,30 +436,22 @@ def export_qwen3_5_mtp_parameters(input_dir: str, output_dir: str, config: Confi
         try:
             with safe_open(file_path, framework="pt") as f:
                 for key in f.keys():
-                    mtp_relative_key = _get_qwen3_5_mtp_relative_key(key)
-                    if mtp_relative_key is not None:
-                        params[key] = f.get_tensor(key)
-                        mtp_relative_keys.add(mtp_relative_key)
+                    module_key = key.removeprefix("model.")
+                    if module_key.startswith("mtp."):
+                        mtp_relative_keys.add(module_key.removeprefix("mtp."))
+                    elif key not in QWEN3_5_EMBEDDING_KEYS and key not in QWEN3_5_LM_HEAD_KEYS:
                         continue
-
-                    if key in QWEN3_5_EMBEDDING_KEYS:
-                        params[key] = f.get_tensor(key)
-                        found_embedding = True
-                        continue
-
-                    if key in QWEN3_5_LM_HEAD_KEYS:
-                        params[key] = f.get_tensor(key)
-                        found_lm_head = True
+                    params[key] = f.get_tensor(key)
         except Exception:
             logger.exception(f"  Error processing {filename}")
             raise
 
-    if not found_embedding:
+    if params.keys().isdisjoint(QWEN3_5_EMBEDDING_KEYS):
         raise ValueError(
             f"No Qwen3.5 shared embedding weights found. Expected one of: {', '.join(QWEN3_5_EMBEDDING_KEYS)}"
         )
 
-    if not config.get("tie_word_embeddings", False) and not found_lm_head:
+    if not config.get("tie_word_embeddings", False) and params.keys().isdisjoint(QWEN3_5_LM_HEAD_KEYS):
         raise ValueError(
             "No Qwen3.5 lm_head weights found for untied embeddings. Expected one of: "
             f"{', '.join(QWEN3_5_LM_HEAD_KEYS)}"
@@ -486,9 +463,6 @@ def export_qwen3_5_mtp_parameters(input_dir: str, output_dir: str, config: Confi
 
     if not any(key.startswith("layers.0.") for key in mtp_relative_keys):
         raise ValueError("No Qwen3.5 MTP decoder layer weights found under mtp.layers.0.*")
-
-    if not params:
-        raise ValueError("No Qwen3.5 MTP parameters found.")
 
     save_params_and_index(params, output_dir)
 
@@ -519,10 +493,7 @@ if __name__ == "__main__":
 
     config = load_config(args.input_dir)
 
-    if args.model_type:
-        model_type = args.model_type.lower()
-    else:
-        model_type = detect_model_type(config)
+    model_type = args.model_type.lower() if args.model_type else detect_model_type(config)
 
     logger.info(f"Detected model type: {model_type}")
 

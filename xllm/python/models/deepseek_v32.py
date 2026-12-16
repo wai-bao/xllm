@@ -1023,11 +1023,6 @@ class DeepseekV3MLAAttention(Attention):
                 context.slot_mapping[: hidden.shape[0]],
                 context.kv_cache,
                 context.rope_cache,
-                self.kv_lora_rank,
-                self.q_lora_rank,
-                self.num_heads_local,
-                self.qk_nope_head_dim,
-                self.qk_rope_head_dim,
                 self.q_a_layernorm.eps,
                 self.kv_a_layernorm.eps,
                 fuse_q_norm_quant,
@@ -1060,9 +1055,6 @@ class DeepseekV3MLAAttention(Attention):
                 context.kv_cache,
                 context.rope_cache,
                 context.slot_mapping[: hidden.shape[0]],
-                self.kv_lora_rank,
-                self.q_lora_rank,
-                self.qk_rope_head_dim,
                 self.q_a_layernorm.eps,
             )
         else:
@@ -1086,11 +1078,6 @@ class DeepseekV3MLAAttention(Attention):
                 context.slot_mapping[: hidden.shape[0]],
                 context.kv_cache,
                 context.rope_cache,
-                self.kv_lora_rank,
-                self.q_lora_rank,
-                self.num_heads_local,
-                self.qk_nope_head_dim,
-                self.qk_rope_head_dim,
                 self.q_a_layernorm.eps,
                 self.kv_a_layernorm.eps,
             )

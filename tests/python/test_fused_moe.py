@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -94,3 +95,29 @@ def test_dp_gather_reduces_then_slices_execution_rows(
     torch.testing.assert_close(output, expected_reduced[expected_start : expected_start + local_rows], rtol=0, atol=0)
     gather.assert_called_once_with(local_input, execution_counts, dp_rank)
     reducer.assert_called_once_with(expert_output)
+
+
+def test_glm54_moe_rounds_after_tp_reduction(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "torch_npu", sys.modules.get("torch_npu", ModuleType("torch_npu")))
+    from xllm.python.models.glm_loop import Glm54DecoderLayer
+
+    hidden = torch.zeros((1, 1), dtype=torch.bfloat16)
+
+    def tp_all_reduce(value: torch.Tensor) -> None:
+        assert value.dtype == torch.float32
+        value.add_(2**-8)
+
+    monkeypatch.setattr(distributed, "tp_all_reduce", tp_all_reduce)
+    monkeypatch.setattr(distributed, "tp_all_gather", lambda x, **_: x)
+    monkeypatch.setattr(kernels, "fused_add_rms_norm", lambda _partials, x, *_: (x, x))
+    layer = SimpleNamespace(
+        size=2,
+        prefill_cp=False,
+        projection_parts=1,
+        attn=lambda x, *_: (x, None),
+        input_norm=torch.nn.Identity(),
+        mlp=lambda x: torch.full_like(x, 1 + 2**-8, dtype=torch.float32),
+        post_norm=torch.nn.RMSNorm(1),
+    )
+    result, _ = Glm54DecoderLayer.forward(layer, hidden, SimpleNamespace(pcp=None), 0, [])
+    torch.testing.assert_close(result, torch.full_like(hidden, 1 + 2**-7), rtol=0, atol=0)

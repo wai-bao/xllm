@@ -94,7 +94,6 @@ _EXPORTS = {
     ),
     "normalization": (
         "fused_add_rms_norm",
-        "tp_add_rms_norm",
         "fused_add_gemma_rms_norm",
         "fused_add_rms_norm_dynamic_quant",
         "fused_eh_norm",

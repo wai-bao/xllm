@@ -41,7 +41,7 @@ Data flow:
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional, cast
 
@@ -60,6 +60,13 @@ from xllm.python.models.glm5_next import (
 # ---------------------------------------------------------------------------
 # Vision config
 # ---------------------------------------------------------------------------
+
+
+VISION_ACTIVATIONS: dict[str, Callable[[torch.Tensor], torch.Tensor]] = {
+    "silu": F.silu,
+    "gelu": F.gelu,
+    "gelu_pytorch_tanh": lambda x: F.gelu(x, approximate="tanh"),
+}
 
 
 @dataclass
@@ -98,6 +105,21 @@ class Glm5NextVisionConfig:
     tp_size: int = 1
     tp_rank: int = 0
 
+    def __post_init__(self) -> None:
+        if self.hidden_act not in VISION_ACTIVATIONS:
+            raise ValueError(f"Unsupported hidden_act: {self.hidden_act}")
+        sizes = (self.num_heads, self.intermediate_size, self.merger_size)
+        if self.tp_size <= 0 or any(size <= 0 or size % self.tp_size for size in sizes):
+            raise ValueError("Vision heads and intermediate sizes must be positive multiples of tp_size")
+        if self.hidden_size <= 0 or self.hidden_size % (4 * self.num_heads):
+            raise ValueError("Vision RoPE requires a positive head dimension divisible by 4")
+
+    @property
+    def merger_size(self) -> int:
+        if self.projection_intermediate_size is None:
+            return self.out_hidden_size * self.in_channels
+        return self.projection_intermediate_size
+
     @classmethod
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Glm5NextVisionConfig:
         def pick(*keys: str, default: Any = None) -> Any:
@@ -106,17 +128,6 @@ class Glm5NextVisionConfig:
                 if value not in (None, -1, ""):
                     return value
             return default
-
-        # The C++ ModelArgs default (``PROPERTY(float, swiglu_limit) = 0.0f``,
-        # model_args.h) leaks into the flat config dict because the C++ side
-        # does not carry the nested ``vision_config.swiglu_limit``. A picked
-        # 0/0.0 is therefore the unset default, not a real limit — and a limit
-        # of 0 would zero the SwiGLU gate/up (clamp(max=0) kills all positive
-        # values), collapsing the whole ViT output to zeros. Fall back to the
-        # HF default 10.0 (config.json vision_config.swiglu_limit).
-        swiglu_limit = pick("swiglu_limit", "mm_swiglu_limit", default=10.0)
-        if not swiglu_limit:
-            swiglu_limit = 10.0
 
         return cls(
             depth=int(pick("mm_num_hidden_layers", "depth", default=24)),
@@ -136,18 +147,10 @@ class Glm5NextVisionConfig:
             temporal_patch_size=int(pick("mm_temporal_patch_size", "temporal_patch_size", default=2)),
             out_hidden_size=int(pick("mm_projection_dim", "out_hidden_size", default=1536)),
             intermediate_size=int(pick("mm_intermediate_size", "intermediate_size", default=4096)),
-            projection_intermediate_size=pick(
-                "projection_intermediate_size",
-                "context_size",
-                "mm_projection_intermediate_size",
-                # GLM-5.3-Flash vision projector (config.json
-                # vision_config.projection_intermediate_size = 10240). The C++
-                # ModelArgs loader should expose it as mm_projection_intermediate_size;
-                # 10240 is the fallback so the merger matches the checkpoint when the
-                # C++ side hasn't been extended yet.
-                default=10240,
+            projection_intermediate_size=int(
+                pick("projection_intermediate_size", "context_size", "mm_projection_intermediate_size", default=10240)
             ),
-            swiglu_limit=swiglu_limit,
+            swiglu_limit=pick("swiglu_limit", "mm_swiglu_limit") or 10.0,
             tp_size=int(parallel_config.get("tp_size", 1)),
             tp_rank=int(parallel_config.get("tp_rank", 0)),
         )
@@ -191,75 +194,38 @@ class VisionPatchEmbed(nn.Module):
 class VisionRotaryEmbedding(nn.Module):
     """inv_freq table for the vision RoPE (half head_dim)."""
 
-    def __init__(self, dim: int, theta: float = 10000.0) -> None:
+    def __init__(self, cfg: Glm5NextVisionConfig) -> None:
         super().__init__()
-        inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+        dim = cfg.hidden_size // cfg.num_heads // 2
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
         return (position_ids.unsqueeze(-1) * self.inv_freq).flatten(1)
 
 
-def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
 def _apply_rotary_pos_emb_vision(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    orig_q_dtype = q.dtype
-    orig_k_dtype = k.dtype
-    q, k = q.float(), k.float()
-    cos, sin = cos.unsqueeze(-2).float(), sin.unsqueeze(-2).float()
-    q_embed = (q * cos) + (_rotate_half(q) * sin)
-    k_embed = (k * cos) + (_rotate_half(k) * sin)
-    return q_embed.to(orig_q_dtype), k_embed.to(orig_k_dtype)
+    x: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor]
+) -> torch.Tensor:
+    cos, sin = position_embeddings
+    values = x.float()
+    left, right = values.chunk(2, dim=-1)
+    return (values * cos + torch.cat((-right, left), dim=-1) * sin).to(x.dtype)
 
 
 class VisionAttention(nn.Module):
-    """MHA with QK-RMSNorm + RoPE, varlen via ``cu_seqlens`` chunking.
-
-    Q/K/V are projected, Q and K get per-head RMSNorm, RoPE is applied, then
-    each ``cu_seqlens`` chunk is attended independently (non-causal) and the
-    outputs are concatenated. Matches the HF GlmOcr non-flash path.
-
-    TP sharding (mirrors vLLM ``Qwen2VisionAttention``):
-      - ``qkv``: :class:`ColumnParallelLinear` (output dim sharded, per-head).
-        Each rank owns ``num_heads // tp_size`` heads of ALL THREE of q/k/v, so
-        the per-partition output is ``3 * num_heads_local * head_dim``. The
-        varlen SDPA runs over the LOCAL heads only.
-      - ``proj``: :class:`RowParallelLinear` (input dim sharded, all-reduced).
-        Consumes the local-head attention output (``num_heads_local *
-        head_dim``) and produces a partial ``dim`` output summed across ranks
-        via all-reduce; the post-reduce output is the full ``dim`` so the
-        surrounding residual stays replicated (identical on every rank).
-
-    At ``tp_size==1`` ``num_heads_local == num_heads`` and the parallel layers
-    skip their collectives, so the path is byte-identical to plain ``nn.Linear``.
-    """
-
     def __init__(self, cfg: Glm5NextVisionConfig) -> None:
         super().__init__()
         self.head_dim = cfg.hidden_size // cfg.num_heads
-        assert cfg.num_heads % cfg.tp_size == 0, (
-            f"vision num_heads {cfg.num_heads} not divisible by tp_size {cfg.tp_size}"
-        )
-        self.num_heads_local = cfg.num_heads // cfg.tp_size
-        qkv_out_local = 3 * self.num_heads_local * self.head_dim
+        hidden_local = cfg.hidden_size // cfg.tp_size
         self.qkv = ColumnParallelLinear(
             cfg.hidden_size,
-            qkv_out_local,
+            3 * hidden_local,
             cfg.tp_size,
-            gather_output=False,
             bias=cfg.attention_bias,
         )
         self.proj = RowParallelLinear(
-            self.num_heads_local * self.head_dim,
+            hidden_local,
             cfg.hidden_size,
             cfg.tp_size,
             bias=cfg.attention_bias,
@@ -273,85 +239,42 @@ class VisionAttention(nn.Module):
         split_sizes: list[int],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
-        seq_length = hidden_states.shape[0]
-        # Reshape over the LOCAL heads (num_heads_local); the qkv
-        # ColumnParallelLinear emits [seq, 3*num_heads_local*head_dim].
-        qkv = self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads_local, self.head_dim).permute(1, 0, 2, 3)
-        query_states, key_states, value_states = qkv.unbind(0)
+        qkv = self.qkv(hidden_states).unflatten(-1, (3, -1, self.head_dim))
+        query_states, key_states, value_states = qkv.unbind(1)
 
-        query_states = self.q_norm(query_states)
-        key_states = self.k_norm(key_states)
+        query_states = _apply_rotary_pos_emb_vision(self.q_norm(query_states), position_embeddings)
+        key_states = _apply_rotary_pos_emb_vision(self.k_norm(key_states), position_embeddings)
 
-        cos, sin = position_embeddings
-        query_states, key_states = _apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
-
-        # Varlen attention via per-chunk SDPA loop (matches HF
-        # transformers.models.glm_ocr bit-identically; the npu_fusion_attention
-        # fused path drifted ~0.998 on the full ViT so it is intentionally not
-        # used -- see the standalone precision harness in vit_precision/).
         query_states = query_states.transpose(0, 1).unsqueeze(0)
         key_states = key_states.transpose(0, 1).unsqueeze(0)
         value_states = value_states.transpose(0, 1).unsqueeze(0)
 
-        q_chunks = torch.split(query_states, split_sizes, dim=2)
-        k_chunks = torch.split(key_states, split_sizes, dim=2)
-        v_chunks = torch.split(value_states, split_sizes, dim=2)
-
-        attn_outputs: list[torch.Tensor] = []
-        for q, k, v in zip(q_chunks, k_chunks, v_chunks):
-            attn_outputs.append(F.scaled_dot_product_attention(q, k, v).transpose(1, 2))
-        attn_output = torch.cat(attn_outputs, dim=1)
-
-        attn_output = attn_output.reshape(seq_length, -1).contiguous()
-        attn_output = self.proj(attn_output)
-        return attn_output
+        if len(split_sizes) == 1:
+            attn_output = F.scaled_dot_product_attention(query_states, key_states, value_states).transpose(1, 2)
+        else:
+            q_chunks = torch.split(query_states, split_sizes, dim=2)
+            k_chunks = torch.split(key_states, split_sizes, dim=2)
+            v_chunks = torch.split(value_states, split_sizes, dim=2)
+            attn_output = torch.cat(
+                [
+                    F.scaled_dot_product_attention(q, k, v).transpose(1, 2)
+                    for q, k, v in zip(q_chunks, k_chunks, v_chunks)
+                ],
+                dim=1,
+            )
+        return self.proj(attn_output.reshape(hidden_states.shape[0], -1).contiguous())
 
 
 class VisionMLP(nn.Module):
-    """Gated MLP: down_proj(act_fn(gate_proj(x)) * up_proj(x)).
-
-    TP sharding (mirrors vLLM ``Qwen2VisionMLP``): ``gate_proj``/``up_proj``
-    are :class:`ColumnParallelLinear` (intermediate dim sharded, each rank owns
-    ``intermediate_size // tp_size`` channels); ``down_proj`` is
-    :class:`RowParallelLinear` (input dim sharded, all-reduced to the full
-    ``hidden_size``). At ``tp_size==1`` the parallel layers hold full weights
-    and skip their collectives, so the path is byte-identical to ``nn.Linear``.
-    """
-
-    def __init__(self, cfg: Glm5NextVisionConfig, bias: bool = True) -> None:
+    def __init__(self, cfg: Glm5NextVisionConfig, *, merger: bool = False) -> None:
         super().__init__()
-        assert cfg.intermediate_size % cfg.tp_size == 0, (
-            f"vision intermediate_size {cfg.intermediate_size} not divisible by tp_size {cfg.tp_size}"
-        )
-        inter_local = cfg.intermediate_size // cfg.tp_size
-        self.gate_proj = ColumnParallelLinear(
-            cfg.hidden_size,
-            inter_local,
-            cfg.tp_size,
-            bias=bias,
-        )
-        self.up_proj = ColumnParallelLinear(
-            cfg.hidden_size,
-            inter_local,
-            cfg.tp_size,
-            bias=bias,
-        )
-        self.down_proj = RowParallelLinear(
-            inter_local,
-            cfg.hidden_size,
-            cfg.tp_size,
-            bias=bias,
-        )
-        if cfg.hidden_act == "silu":
-            self.act_fn = F.silu
-        elif cfg.hidden_act == "gelu":
-            self.act_fn = F.gelu
-        elif cfg.hidden_act == "gelu_pytorch_tanh":
-            self.act_fn = lambda x: F.gelu(x, approximate="tanh")
-        else:
-            raise ValueError(f"Unsupported hidden_act: {cfg.hidden_act}")
-        # GLM-5.3-Flash SwiGLU clamp (HF Glm5NextVisionMLP): clamp gate/up before
-        # the gated multiply. gate is upper-clamped only; up is +/- clamped.
+        hidden = cfg.out_hidden_size if merger else cfg.hidden_size
+        inter_local = (cfg.merger_size if merger else cfg.intermediate_size) // cfg.tp_size
+        bias = cfg.attention_bias and not merger
+        self.gate_proj = ColumnParallelLinear(hidden, inter_local, cfg.tp_size, bias=bias)
+        self.up_proj = ColumnParallelLinear(hidden, inter_local, cfg.tp_size, bias=bias)
+        self.down_proj = RowParallelLinear(inter_local, hidden, cfg.tp_size, bias=bias)
+        self.act_fn = VISION_ACTIVATIONS[cfg.hidden_act]
         self.swiglu_limit = cfg.swiglu_limit
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
@@ -371,7 +294,7 @@ class VisionBlock(nn.Module):
         self.norm1 = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.norm2 = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.attn = VisionAttention(cfg)
-        self.mlp = VisionMLP(cfg, bias=cfg.attention_bias)
+        self.mlp = VisionMLP(cfg)
 
     def forward(
         self,
@@ -389,44 +312,10 @@ class VisionBlock(nn.Module):
 
 
 class VisionPatchMerger(VisionMLP):
-    """Patch merger matching ``GlmOcrVisionPatchMerger``.
-
-    proj -> GELU(LayerNorm(proj(x))) -> down_proj(act_fn(gate_proj(x)) * up_proj(x))
-
-    For GLM-5.3-Flash: ``dim = out_hidden_size``, ``context_dim =
-    projection_intermediate_size``, ``bias = False``.
-
-    TP sharding (mirrors vLLM ``Qwen2VisionPatchMerger``): ``proj`` (dim->dim,
-    small) and ``post_projection_norm`` stay REPLICATED; ``gate_proj``/
-    ``up_proj`` are :class:`ColumnParallelLinear` (context_dim sharded, each
-    rank owns ``context_dim // tp_size`` channels); ``down_proj`` is
-    :class:`RowParallelLinear` (input dim sharded, all-reduced to the full
-    ``dim``). The all-reduced ``down_proj`` output is full-``dim`` so the merger
-    output can scatter into the LLM input embeds exactly as the replicated path.
-    At ``tp_size==1`` the parallel layers hold full weights and skip their
-    collectives, so the path is byte-identical to ``nn.Linear``.
-    """
-
-    def __init__(
-        self,
-        dim: int,
-        context_dim: int,
-        hidden_act: str,
-        bias: bool = False,
-        tp_size: int = 1,
-        swiglu_limit: float | None = 10.0,
-    ) -> None:
-        super().__init__(
-            Glm5NextVisionConfig(
-                hidden_size=dim,
-                intermediate_size=context_dim,
-                hidden_act=hidden_act,
-                tp_size=tp_size,
-                swiglu_limit=swiglu_limit,
-            ),
-            bias=bias,
-        )
-        self.proj = nn.Linear(dim, dim, bias=bias)
+    def __init__(self, cfg: Glm5NextVisionConfig) -> None:
+        super().__init__(cfg, merger=True)
+        dim = cfg.out_hidden_size
+        self.proj = nn.Linear(dim, dim, bias=False)
         self.post_projection_norm = nn.LayerNorm(dim)
         self.act1 = nn.GELU()
 
@@ -447,19 +336,10 @@ class Glm5NextVisionModel(nn.Module):
         self.cfg = cfg
         self.patch_embed = VisionPatchEmbed(cfg)
 
-        head_dim = cfg.hidden_size // cfg.num_heads
-        self.rotary_pos_emb = VisionRotaryEmbedding(head_dim // 2)
+        self.rotary_pos_emb = VisionRotaryEmbedding(cfg)
 
         self.blocks = nn.ModuleList([VisionBlock(cfg) for _ in range(cfg.depth)])
-        projection_size = cfg.projection_intermediate_size
-        self.merger = VisionPatchMerger(
-            dim=cfg.out_hidden_size,
-            context_dim=int(projection_size) if projection_size is not None else cfg.out_hidden_size * cfg.in_channels,
-            hidden_act=cfg.hidden_act,
-            bias=False,
-            tp_size=cfg.tp_size,
-            swiglu_limit=cfg.swiglu_limit,
-        )
+        self.merger = VisionPatchMerger(cfg)
         self.downsample = nn.Conv2d(
             in_channels=cfg.hidden_size,
             out_channels=cfg.out_hidden_size,
@@ -484,17 +364,19 @@ class Glm5NextVisionModel(nn.Module):
             grid_thw: ``(num_images, 3)`` T/H/W per image.
         """
         position_ids: list[torch.Tensor] = []
-        split_sizes: list[int] = []
         merge = self.cfg.spatial_merge_size
-        for frames, height, width in vision_grid_dimensions(grid_thw):
-            ids = vision_spatial_position_ids(height, width, merge, grid_thw.device)
+        grid = vision_grid_dimensions(grid_thw)
+        split_sizes = [grid_height * grid_width for frames, grid_height, grid_width in grid for _ in range(frames)]
+        if not split_sizes or sum(split_sizes) != hidden_states.shape[0]:
+            raise ValueError("Vision grid does not match the number of input patches")
+        for frames, grid_height, grid_width in grid:
+            ids = vision_spatial_position_ids(grid_height, grid_width, merge, grid_thw.device)
             position_ids.append(ids if frames == 1 else ids.repeat(frames, 1))
-            split_sizes.extend([height * width] * frames)
 
         hidden_states = self.patch_embed(hidden_states)
         rotary_emb = self.rotary_pos_emb(torch.cat(position_ids, dim=0))
-        emb = torch.cat((rotary_emb, rotary_emb), dim=-1)
-        position_embeddings = (emb.cos(), emb.sin())
+        emb = torch.cat((rotary_emb, rotary_emb), dim=-1).unsqueeze(1)
+        position_embeddings = (emb.cos().float(), emb.sin().float())
 
         for blk in self.blocks:
             hidden_states = blk(
@@ -524,18 +406,6 @@ class Glm5NextVisionModel(nn.Module):
             src_prefixes=("model.visual.",),
         )
 
-        for name in (
-            "patch_embed.proj.weight",
-            "patch_embed.proj.bias",
-        ):
-            loader.copy_replicated(name)
-
-        def copy_qkv(name: str) -> None:
-            tensor = loader.get_tensor(name)
-            third = tensor.size(0) // 3
-            shards = [loader.shard(tensor.narrow(0, index * third, third), dim=0) for index in range(3)]
-            loader.copy_in(name, torch.cat(shards, dim=0))
-
         for index in range(self.cfg.depth):
             block = f"blocks.{index}."
             for name in (
@@ -545,19 +415,23 @@ class Glm5NextVisionModel(nn.Module):
                 "attn.k_norm.weight",
             ):
                 loader.copy_replicated(block + name)
-            copy_qkv(block + "attn.qkv.weight")
+            for suffix in ("weight", "bias") if self.cfg.attention_bias else ("weight",):
+                name = block + "attn.qkv." + suffix
+                qkv = loader.get_tensor(name).unflatten(0, (3, self.cfg.hidden_size))
+                loader.copy_in(name, loader.shard(qkv, dim=1, contiguous=False).flatten(0, 1))
             loader.copy_shard(block + "attn.proj.weight", dim=1)
             loader.copy_shard(block + "mlp.gate_proj.weight", dim=0)
             loader.copy_shard(block + "mlp.up_proj.weight", dim=0)
             loader.copy_shard(block + "mlp.down_proj.weight", dim=1)
             if self.cfg.attention_bias:
-                copy_qkv(block + "attn.qkv.bias")
                 loader.copy_replicated(block + "attn.proj.bias")
                 loader.copy_shard(block + "mlp.gate_proj.bias", dim=0)
                 loader.copy_shard(block + "mlp.up_proj.bias", dim=0)
                 loader.copy_replicated(block + "mlp.down_proj.bias")
 
         for name in (
+            "patch_embed.proj.weight",
+            "patch_embed.proj.bias",
             "post_layernorm.weight",
             "downsample.weight",
             "downsample.bias",

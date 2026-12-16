@@ -109,9 +109,6 @@ def _make_inputs(nz_cache: bool = False) -> dict[str, Any]:
         "kv_cache": _cache(_KV_LORA_RANK),
         "rope_cache": _cache(_QK_ROPE_HEAD_DIM),
         "slot_mapping": torch.arange(_TOKEN_NUM, dtype=torch.int32).npu(),
-        "cache_mode": 3 if nz_cache else 1,
-        "q_lora_rank": _Q_LORA_RANK,
-        "qk_rope_head_dim": _QK_ROPE_HEAD_DIM,
         "norm_epsilon": 1e-5,
     }
 

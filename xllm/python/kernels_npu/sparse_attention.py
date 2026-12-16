@@ -16,6 +16,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from functools import cached_property
+from typing import TYPE_CHECKING, cast
+
 import torch
 from xllm_kernel.ops.attention import dsa as _dsa_attention
 from xllm_kernel.ops.attention.dsa.indexer import lightning_indexer, lightning_indexer_out
@@ -29,6 +33,133 @@ from xllm_kernel.ops.attention.dsa.indexer import (
 from xllm_kernel.ops.attention.dsa.indexer import (
     scatter_nd_update as scatter_nd_update,
 )
+
+if TYPE_CHECKING:
+    from xllm.python.layers.attention import Attention
+
+
+def merge_mla_banks(
+    first: tuple[torch.Tensor, torch.Tensor], second: tuple[torch.Tensor, torch.Tensor]
+) -> torch.Tensor:
+    prefix, prefix_lse = first
+    window, window_lse = second
+    prefix_empty = torch.isneginf(prefix_lse)
+    window_empty = torch.isneginf(window_lse)
+    delta = (window_lse - prefix_lse).masked_fill(prefix_empty & window_empty, 0)
+    window_weight = torch.sigmoid(delta)
+    prefix = prefix.masked_fill(prefix_empty, 0)
+    window = window.masked_fill(window_empty, 0)
+    return (prefix.float() * (1 - window_weight) + window.float() * window_weight).to(prefix.dtype)
+
+
+@dataclass
+class PagedSparseDecode:
+    table: torch.Tensor
+    page_size: int
+    lengths: torch.Tensor
+    index_table: torch.Tensor
+    window_size: int
+    candidates: torch.Tensor | None = field(init=False, default=None)
+    _indices: dict[torch.Tensor, torch.Tensor] = field(init=False, default_factory=dict)
+
+    @cached_property
+    def _window(self) -> torch.Tensor:
+        size = min(self.window_size, self.table.shape[1] * self.page_size)
+        positions = (self.lengths[:, None] - self.window_size).clamp_min(0) + torch.arange(
+            size, device=self.table.device
+        )
+        return torch.where(positions < self.lengths[:, None], positions, -1).to(torch.int32).unsqueeze(1)
+
+    @cached_property
+    def _query_ends(self) -> torch.Tensor:
+        return torch.arange(1, self.table.shape[0] + 1, device=self.table.device, dtype=torch.int32)
+
+    def select(self, query: torch.Tensor, cache: torch.Tensor, weights: torch.Tensor, topk: int) -> torch.Tensor:
+        return (
+            lightning_indexer(
+                query.contiguous(),
+                cache.reshape(*cache.shape[:2], 1, query.shape[-1]),
+                (weights * query.shape[1] ** -0.5).to(query.dtype),
+                self._query_ends,
+                self.lengths,
+                self.index_table,
+                layout_query="TND",
+                layout_key="PA_BSND",
+                selected_count=topk,
+                sparse_mode=3,
+                pre_tokens=2**63 - 1,
+                next_tokens=2**63 - 1,
+                return_value=False,
+            )
+            .reshape(query.shape[0], topk)
+            .long()
+        )
+
+    def attend(
+        self,
+        layer: Attention,
+        q: torch.Tensor,
+        prefix: tuple[torch.Tensor, torch.Tensor],
+        window_bank: tuple[torch.Tensor, torch.Tensor] | None,
+        topk: torch.Tensor,
+    ) -> torch.Tensor:
+        table, page_size = self.table, self.page_size
+        short_context = table.shape[1] * page_size <= 128
+        indices = self._indices.get(topk)
+        if indices is None:
+            indices = torch.where(topk < self.lengths[:, None], topk, -1).to(torch.int32).unsqueeze(1)
+            self._indices[topk] = indices
+
+        if not short_context:
+            query, rope = q.split((prefix[0].shape[-1], prefix[1].shape[-1]), dim=-1)
+            query, rope = query.contiguous(), rope.contiguous()
+
+        def attend(
+            bank: tuple[torch.Tensor, torch.Tensor], selection: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            if short_context:
+                logical = selection.squeeze(1).long()
+                positions = logical.clamp_min(0)
+                if table.shape[1] == 1:
+                    slots = (table.long() * page_size + positions).flatten()
+                else:
+                    pages = table.gather(1, positions // page_size)
+                    slots = (pages * page_size + positions % page_size).flatten()
+                latent, rotary = (v.index_select(0, slots).view(q.shape[0], -1, v.shape[-1]) for v in bank)
+                scores = torch.bmm(q, torch.cat((latent, rotary), dim=-1).transpose(1, 2)).float() * layer.scale
+                scores.masked_fill_(logical[:, None] < 0, -torch.inf)
+                output = torch.bmm(scores.softmax(-1).to(q.dtype), latent)
+                return output, scores.logsumexp(-1, keepdim=True) if window_bank is not None else None
+            key, key_rope = (values.view(-1, self.page_size, 1, values.shape[-1]) for values in bank)
+            output, maximum, denominator = sparse_flash_attention_lse(
+                query,
+                key,
+                key,
+                selection,
+                self.table,
+                self._query_ends,
+                self.lengths,
+                rope,
+                key_rope,
+                layer.scale,
+                sparse_block_size=1,
+                layout_query="TND",
+                layout_kv="PA_BSND",
+                sparse_mode=3,
+                return_softmax_lse=window_bank is not None,
+            )
+            if window_bank is None:
+                return output, None
+            return output, (maximum + denominator.log()).squeeze(0).unsqueeze(-1)
+
+        result = attend(prefix, indices)
+        if window_bank is None:
+            return result[0]
+        window = attend(window_bank, self._window)
+        return merge_mla_banks(
+            cast(tuple[torch.Tensor, torch.Tensor], result),
+            cast(tuple[torch.Tensor, torch.Tensor], window),
+        )
 
 
 def supports_pool_key_indexer(head_dim: int, topk: int, pool_size: int) -> bool:
@@ -533,6 +664,7 @@ def kv_quant_sparse_flash_attention(
 
 
 __all__ = [
+    "PagedSparseDecode",
     "dynamic_block_quant",
     "write_mla_c8_kv_cache",
     "kv_quant_sparse_flash_attention",

@@ -16,11 +16,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 import torch.nn as nn
 
 from xllm.python.model_platform_support import MODEL_PLATFORM_SUPPORT
 from xllm.python.platform import current_platform
+
+if TYPE_CHECKING:
+    import torch
 
 _ModelPath = tuple[str, str]
 _REGISTRY: dict[str, _ModelPath] = {}
@@ -66,6 +70,19 @@ def get_model_class(name: str) -> type[nn.Module]:
 
     model_cls = getattr(import_module(module_name), class_name)
     return model_cls
+
+
+def create_model(
+    name: str,
+    model_config: dict[str, Any],
+    parallel_config: dict[str, Any],
+    execution_config: dict[str, Any],
+    device: torch.device,
+) -> nn.Module:
+    cls = get_model_class(name)
+    if getattr(cls, "supports_execution_config", False):
+        return cls(model_config, parallel_config, device, execution_config=execution_config)
+    return cls(model_config | execution_config, parallel_config, device)
 
 
 def _register_builtin_models() -> None:
@@ -191,8 +208,8 @@ def _register_builtin_models() -> None:
         "deepseek_v4_mtp",
     )
     _register_model_path(
-        "xllm.python.models.glm5_4",
-        "Glm54ForCausalLM",
+        "xllm.python.models.glm_loop",
+        "GlmLoopForCausalLM",
         "glm5_4",
         "Glm54ForCausalLM",
         "glm_loop",
@@ -200,8 +217,8 @@ def _register_builtin_models() -> None:
         "GlmLoopForCausalLM",
     )
     _register_model_path(
-        "xllm.python.models.glm5_4_mtp",
-        "Glm54MtpForCausalLM",
+        "xllm.python.models.glm_loop",
+        "GlmLoopMtpForCausalLM",
         "glm5_4_mtp",
         "Glm54MtpForCausalLM",
         "glm_loop_mtp",
@@ -224,7 +241,7 @@ def _register_builtin_models() -> None:
         "glm5_next_mtp",
     )
     _register_model_path(
-        "xllm.python.models.glm5_4",
+        "xllm.python.models.glm_loop",
         "Glm54VLModel",
         "glm_loop_vl",
         "GlmLoopForConditionalGeneration",

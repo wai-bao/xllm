@@ -39,11 +39,6 @@ def deepseek_mla_preprocess_decode(
     slot_mapping: torch.Tensor,
     kv_cache: torch.Tensor,
     rope_cache: torch.Tensor,
-    kv_lora_rank: int,
-    q_lora_rank: int,
-    num_heads: int,
-    qk_nope_head_dim: int,
-    qk_rope_head_dim: int,
     q_norm_epsilon: float,
     kv_norm_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -68,11 +63,6 @@ def deepseek_mla_preprocess_decode(
         slot_mapping,
         kv_cache,
         rope_cache,
-        kv_lora_rank,
-        q_lora_rank,
-        num_heads,
-        qk_nope_head_dim,
-        qk_rope_head_dim,
         q_norm_epsilon,
         kv_norm_epsilon,
     )
@@ -132,9 +122,6 @@ def deepseek_mla_preprocess_decode_v2(
     kv_cache: torch.Tensor,
     rope_cache: torch.Tensor,
     slot_mapping: torch.Tensor,
-    kv_lora_rank: int,
-    q_lora_rank: int,
-    qk_rope_head_dim: int,
     norm_epsilon: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Report that MLAPO-v2 decode preprocessing is NPU-only."""
@@ -161,9 +148,6 @@ def deepseek_mla_preprocess_decode_v2(
         kv_cache,
         rope_cache,
         slot_mapping,
-        kv_lora_rank,
-        q_lora_rank,
-        qk_rope_head_dim,
         norm_epsilon,
     )
     raise NotImplementedError("deepseek_mla_preprocess_decode_v2 is available only on NPU")

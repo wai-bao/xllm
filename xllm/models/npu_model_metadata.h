@@ -802,6 +802,7 @@ using Glm4vMultimodalProcessor = MultimodalProcessor<GLM4VPromptProcessor,
 REGISTER_MULTIMODAL_PROCESSOR(glm4v, Glm4vMultimodalProcessor);
 
 REGISTER_MPOSITION_GENERATOR(glm4v, xllm::Glm4VMPositionGenerator);
+REGISTER_MPOSITION_GENERATOR(glm_loop, xllm::Glm4VMPositionGenerator);
 
 REGISTER_MODEL_ARGS(glm4v, [&] {
   LOAD_ARG_OR(model_type, "model_type", "glm4v");

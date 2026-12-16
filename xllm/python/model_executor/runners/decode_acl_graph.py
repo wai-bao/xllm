@@ -354,8 +354,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         """
         if input_ids.dim() != 1:
             return None
-        if self._can_execute_graph is not None and not self._can_execute_graph(input_ids, metadata):
-            return None
         batch_size = input_ids.numel()
         if mtp_topk_indices is not None and (mtp_topk_indices.dim() < 2 or mtp_topk_indices.shape[0] != batch_size):
             raise ValueError(
@@ -367,6 +365,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if is_graph_warmup and self.captures_kv_writes:
             self._capture_kv_write_variants(metadata)
         if metadata.is_prefill or metadata.is_chunked_prefill:
+            return None
+        if self._can_execute_graph is not None and not self._can_execute_graph(batch_size, metadata):
             return None
         group_infos = getattr(self.attention_backend, "group_infos", None)
         if not getattr(self.attention_backend, "moe_graph_capturable", True):
