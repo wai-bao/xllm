@@ -77,8 +77,8 @@ _GROUP_NAMES = frozenset(("tp", "dp", "moe_tp", "moe_ep", "cp", "layerwise", "dc
 # within-cohort stride: the strided derivation above would otherwise mix
 # ranks from different requests. DCP then matches the DP-local ownership in
 # ParallelArgs::kv_split_rank.
-_CONTIGUOUS_GROUPS = frozenset(("tp", "moe_tp", "layerwise", _ENGRAM_TP_GROUP))
-_STRIDED_COHORT_GROUPS = frozenset(("cp", "dcp"))
+_CONTIGUOUS_GROUPS = frozenset(("local_tp", "tp", "moe_tp", "layerwise", _ENGRAM_TP_GROUP))
+_STRIDED_COHORT_GROUPS = frozenset(("cp", "dcp", "peer_tp"))
 
 _DEFAULT_HCCL_BUFFER_NAME = "xllm_shared"
 _HCCL_BUFFER_NAME_MAX_LENGTH = 127
@@ -296,6 +296,28 @@ def init_process_group(
     if group_name not in _GROUP_NAMES:
         raise ValueError(f"unsupported parallel group: {group_name}")
     device_obj = torch.device(device)
+    memberships = _group_memberships(group_name, world_size, global_world_size, group_stride)
+    _ensure_world(host, port, device_obj, global_rank, global_world_size)
+    return _init_subgroup(group_name, device_obj, memberships, global_rank, rank)
+
+
+def init_tp_subgroups(device: torch.device, local_size: int) -> None:
+    tp = get_process_group(device, "tp")
+    if local_size <= 0 or tp.size() % local_size:
+        raise ValueError(f"local TP size {local_size} must divide TP size {tp.size()}")
+    global_rank = dist.get_rank()
+    world = dist.get_world_size()
+    peer_rank, local_rank = divmod(tp.rank(), local_size)
+    local = _group_memberships("local_tp", local_size, world)
+    peers = _group_memberships("peer_tp", tp.size() // local_size, world, local_size)
+    _init_subgroup("local_tp", device, local, global_rank, local_rank)
+    _init_subgroup("peer_tp", device, peers, global_rank, peer_rank)
+
+
+def _init_subgroup(
+    group_name: str, device_obj: torch.device, memberships: list[list[int]], global_rank: int, rank: int
+) -> ProcessGroup:
+    world_size = len(memberships[0])
     group_key = (group_name, str(device_obj))
     group = _groups.get(group_key)
     if group is not None:
@@ -307,13 +329,11 @@ def init_process_group(
             )
         return group
 
-    memberships = _group_memberships(group_name, world_size, global_world_size, group_stride)
-    _ensure_world(host, port, device_obj, global_rank, global_world_size)
     backend = _backend_for(device_obj)
 
     own = None
     own_ranks: list[int] = []
-    for index, ranks in enumerate(memberships):
+    for ranks in memberships:
         pg_options = _hccl_pg_options(device_obj, group_name, len(ranks))
         if group_name == _ENGRAM_TP_GROUP and pg_options is not None:
             # Engram gathers run on the prefetch stream and need their own CCL buffer.
@@ -329,7 +349,7 @@ def init_process_group(
     if own is None or own.rank() != rank:
         raise RuntimeError(
             f"derived {group_name} membership disagrees with the caller: global "
-            f"rank {global_rank} of {global_world_size} expected rank {rank} of "
+            f"rank {global_rank} expected rank {rank} of "
             f"{world_size}, got {None if own is None else own.rank()}"
         )
     _groups[group_key] = own
@@ -526,10 +546,10 @@ def moe_ep_all_reduce(x: torch.Tensor) -> None:
     all_reduce_(x, "moe_ep")
 
 
-def moe_ep_hccl_info(device: torch.device | str) -> tuple[str, int, int]:
+def moe_ep_hccl_info(device: torch.device | str, *, group_name: str = "moe_ep") -> tuple[str, int, int]:
     """Return the initialized expert group's HCCL name, rank and size."""
     device_obj = torch.device(device)
-    group = get_process_group(device_obj, "moe_ep")
+    group = get_process_group(device_obj, group_name)
     rank, world_size = group.rank(), group.size()
     if world_size <= 1 or not 0 <= rank < world_size:
         raise RuntimeError(f"MoE EP dispatch requires an initialized multi-rank group: rank {rank}/{world_size}")
@@ -830,6 +850,7 @@ def gather_dp_execution_tokens(
 
 __all__ = [
     "init_process_group",
+    "init_tp_subgroups",
     "tp_rank",
     "cp_rank",
     "cp_world_size",

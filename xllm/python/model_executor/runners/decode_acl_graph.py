@@ -180,6 +180,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._private_swa_window = getattr(attention_backend, "private_swa_window", False)
         self._fixed_dp_graph_layout = self._private_swa_window or fixed_dp_graph_layout
         self._graph_context_kv_writer: Callable[..., torch.Tensor] | None = None
+        self._can_execute_graph = getattr(model, "can_execute_graph", None)
         self._max_capture_tokens: int | None = getattr(model, "graph_capture_token_limit", None)
         self._enable_decode_no_padding = enable_graph_mode_decode_no_padding
         # New exact shapes can arrive while native input preparation copies
@@ -352,6 +353,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         that call so scheduler updates are decoded again on the next step.
         """
         if input_ids.dim() != 1:
+            return None
+        if self._can_execute_graph is not None and not self._can_execute_graph(input_ids, metadata):
             return None
         batch_size = input_ids.numel()
         if mtp_topk_indices is not None and (mtp_topk_indices.dim() < 2 or mtp_topk_indices.shape[0] != batch_size):

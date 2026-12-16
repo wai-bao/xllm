@@ -37,6 +37,12 @@ std::optional<std::string> validate_context_parallel_config(
   const int32_t dp_size = options.dp_size();
   const int32_t kv_split = options.kv_split_size_effective();
 
+  if (model_type == "glm_loop" && options.enable_disagg_pd() &&
+      (dp_size > 1 || engine_type == EngineType::VLM ||
+       engine_type == EngineType::VLMSSM)) {
+    return "GLM-5.4 does not support disaggregated PD with DP or vision";
+  }
+
   if (cp_size == 1) {
     if (!Platform::is_npu() || kv_split == 1) {
       return std::nullopt;
@@ -168,10 +174,14 @@ std::optional<std::string> validate_context_parallel_config(
         return "Python model-side CP does not support model_type=" +
                model_type +
                "; supported models are qwen3, glm_moe_dsa, deepseek_v4, "
-               "glm5_next, glm5_next_text and glm5_3_flash.";
+               "glm_loop, glm5_next, glm5_next_text and glm5_3_flash.";
       }
       if (options.enable_torch_compile()) {
         return "Python model-side CP requires enable_torch_compile=false";
+      }
+      if (model_type == "glm_loop" &&
+          (cp_size != 2 || options.ep_size() != global_world_size)) {
+        return "Python GLM Loop CP requires cp_size=2 and ep_size=world_size";
       }
       const bool is_glm5_next = is_glm5_next_target_model_type(model_type);
       if (dp_size != 1 && !is_glm5_next) {
