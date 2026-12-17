@@ -110,16 +110,16 @@ class CpContext:
     # from the local packed hidden and, reused as a scatter index, writes the
     # FIA output back into the [total_local] layout (padding rows stay zero).
     query_index: torch.Tensor
-    # FIA host actual_seq_lengths: real query count of each non-empty
+    # Leading-zero offsets for real query count of each non-empty
     # (sequence, half) segment, cumulative.
     q_cu_seqlens: list[int]
     # Device form consumed by sparse MLA in every layer.
     q_cu_seqlens_tensor: torch.Tensor
-    # [sum(kv_cu_seqlens)] index into the global-order KV selecting each
+    # [kv_cu_seqlens[-1]] index into the global-order KV selecting each
     # segment's causal prefix [0, prefix_len), packed in the same segment order
     # as query_index.
     kv_gather_index: torch.Tensor
-    # FIA actual_seq_lengths_kv: causal-prefix length of each segment,
+    # Leading-zero offsets for causal-prefix length of each segment,
     # cumulative. prefix_len == segment_start + query_count, so with
     # sparse_mode=3 query row i attends KV [0, segment_start + i] exactly.
     kv_cu_seqlens: list[int]
@@ -157,8 +157,8 @@ def build_cp_context(
         restore_index,
         query_index,
         kv_gather_index,
-        q_cu_seqlens,
-        kv_cu_seqlens,
+        q_ends,
+        kv_ends,
         segment_seq_indices,
         segment_kv_seq_lens,
         total_local,
@@ -170,6 +170,7 @@ def build_cp_context(
         device,
     )
 
+    q_cu_seqlens = [0, *q_ends]
     return CpContext(
         cp_size=index(cp_size),
         cp_rank=index(cp_rank),
@@ -182,7 +183,7 @@ def build_cp_context(
         q_cu_seqlens=q_cu_seqlens,
         q_cu_seqlens_tensor=torch.tensor(q_cu_seqlens, dtype=torch.int32, device=device),
         kv_gather_index=kv_gather_index,
-        kv_cu_seqlens=kv_cu_seqlens,
+        kv_cu_seqlens=[0, *kv_ends],
         segment_seq_indices=segment_seq_indices,
         segment_kv_seq_lens=segment_kv_seq_lens,
         segment_kv_seq_lens_tensor=torch.tensor(

@@ -50,7 +50,7 @@ class _IndexHistory:
             index_cache=self.cache,
             slot_mapping=positions,
             block_table=self.block_table,
-            actual_seq_q=torch.tensor([positions.numel()], device=positions.device),
+            q_cu_seq_lens=torch.tensor([0, positions.numel()], device=positions.device),
             actual_seq_kv=torch.tensor([length], device=positions.device),
             index_cache_scale=None,
             get_quant_indexer_metadata=MagicMock(),

@@ -1354,7 +1354,7 @@ class DeepseekV3Indexer(nn.Module):
         *,
         cache_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        actual_seq_q = ctx.actual_seq_q
+        q_cu_seq_lens = ctx.q_cu_seq_lens
         actual_seq_kv = ctx.actual_seq_kv
         cache_hidden = hidden if cache_hidden is None else cache_hidden
         cp = ctx.cp_context
@@ -1441,7 +1441,7 @@ class DeepseekV3Indexer(nn.Module):
                 q_scale,
                 index_cache_scale,
                 qli_metadata,
-                actual_seq_q,
+                q_cu_seq_lens[1:],
                 actual_seq_kv,
                 block_table,
                 self.topk,
@@ -1471,7 +1471,7 @@ class DeepseekV3Indexer(nn.Module):
             q,
             index_cache,
             weights,
-            ctx.actual_seq_q,
+            ctx.q_cu_seq_lens[1:],
             ctx.actual_seq_kv,
             block_table,
             "TND",

@@ -132,13 +132,15 @@ def test_prepare_metadata_preserves_active_dcp_forward(
     assert backend._sfa_metadata is active_context
     assert backend._local_slot_mapping is active_slots
     assert torch.equal(backend._builder.dcp_local_seq_lens_buf, builder_lengths)
+    assert hasattr(prepared, "slot_mapping")
     assert prepared.slot_mapping is candidate.slot_mapping
     assert prepared.block_table is candidate.block_table
-    assert prepared.actual_seq_kv is candidate.kv_seq_lens
+    assert prepared.device.q_cu_seq_lens is candidate.q_cu_seq_lens
+    assert prepared.device.kv_seq_lens is candidate.kv_seq_lens
     candidate.kv_seq_lens_host_values[0] = 999
     candidate.q_cu_seq_lens_host_values[1] = 999
-    assert prepared.kv_lengths == [128, 129, 512, 513]
-    assert prepared.query_ends == [1, 2, 3, 4]
+    assert prepared.host.kv_seq_lens == [128, 129, 512, 513]
+    assert prepared.host.q_cu_seq_lens == [0, 1, 2, 3, 4]
 
 
 @pytest.mark.parametrize("graph_mode", [False, True])
@@ -667,7 +669,7 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
     torch.testing.assert_close(keys, global_key)
     torch.testing.assert_close(ropes, global_rope)
     gather.assert_called_once()
-    assert attention.call_args.args[5] is cp.q_cu_seqlens_tensor
+    assert torch.equal(attention.call_args.args[5], cp.q_cu_seqlens_tensor[1:])
     assert attention.call_args.args[6] is cp.segment_kv_seq_lens_tensor
     expected_output = torch.zeros_like(query)
     expected_output[cp.query_index] = query[cp.query_index] + 10

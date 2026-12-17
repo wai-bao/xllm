@@ -540,7 +540,7 @@ def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_cha
         page_size=4,
         is_mla=False,
         prepare_metadata=lambda metadata, **_kwargs: SimpleNamespace(
-            actual_seq_q=list(execution_q_cu_seq_lens(metadata)[1:]), query_ends=None
+            host=SimpleNamespace(q_cu_seq_lens=list(execution_q_cu_seq_lens(metadata)))
         ),
     )
     block_runner = DecodeAclGraphRunner(
@@ -626,9 +626,9 @@ def test_causal_and_non_causal_graph_buffer_ownership(
 ) -> None:
     runner.num_decode_tokens_per_req = 4
     runner.attention_backend.prepare_metadata = lambda metadata, **_kwargs: SimpleNamespace(
-        actual_seq_q=metadata.q_cu_seq_lens_host_values[1:],
-        actual_seq_kv=list(metadata.kv_seq_lens_host_values),
-        query_ends=metadata.q_cu_seq_lens_host_values[1:],
+        host=SimpleNamespace(
+            q_cu_seq_lens=metadata.q_cu_seq_lens_host_values, kv_seq_lens=list(metadata.kv_seq_lens_host_values)
+        ),
     )
     tokens = torch.arange(2, dtype=torch.int32)
     token_metadata = _metadata()

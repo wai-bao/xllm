@@ -131,7 +131,7 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             # on the serialized Launch stream and inside ACL graph capture, so
             # MTP's Device-updated lengths and slots remain live on every replay.
             slot_mapping = prepared.slot_mapping
-            kv_seq_lens = prepared.actual_seq_kv
+            kv_seq_lens = prepared.device.kv_seq_lens
             if graph_mode:
                 self._mla_max_seqlen_k = prepared.block_table.shape[1] * self.logical_page_size
         else:
@@ -284,7 +284,7 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
         attn_metadata = self._sfa_metadata
         if attn_metadata is None:
             raise RuntimeError("SFA DCP execute_mla requires prepare()")
-        if self._mla_actual_seq_q is None or self._mla_actual_seq_kv is None:
+        if self._mla_q_cu_seq_lens is None or self._mla_actual_seq_kv is None:
             raise RuntimeError("SFA DCP execute_mla requires MLA sequence lengths from prepare()")
         ctx = get_forward_context()
         layer_cache = ctx.layer_caches[layer.layer_id]
@@ -332,7 +332,7 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
                 kv_cache,
                 topk.index_select(0, query_index).contiguous(),
                 attn_metadata,
-                cp_context.q_cu_seqlens_tensor,
+                cp_context.q_cu_seqlens_tensor[1:],
                 cp_context.segment_kv_seq_lens_tensor,
                 block_table=self._segment_block_table(block_table, cp_context),
             )
@@ -347,6 +347,6 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             kv_cache,
             topk,
             attn_metadata,
-            self._mla_actual_seq_q,
+            self._mla_q_cu_seq_lens[1:],
             self._mla_actual_seq_kv,
         )

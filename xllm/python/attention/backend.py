@@ -827,7 +827,7 @@ class MlaIndexContext:
     index_cache: torch.Tensor
     slot_mapping: torch.Tensor
     block_table: torch.Tensor | None
-    actual_seq_q: torch.Tensor
+    q_cu_seq_lens: torch.Tensor
     actual_seq_kv: torch.Tensor
     index_cache_scale: torch.Tensor | None
     get_quant_indexer_metadata: Callable[[int, int, int, int], torch.Tensor]

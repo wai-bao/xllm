@@ -369,9 +369,7 @@ class _FakeNonCausalAttentionBackend:
         del device_kv_lengths
         offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
         return SimpleNamespace(
-            actual_seq_q=list(offsets[1:]),
-            actual_seq_kv=list(metadata.kv_seq_lens_host_values),
-            query_ends=list(offsets[1:]),
+            host=SimpleNamespace(q_cu_seq_lens=list(offsets), kv_seq_lens=list(metadata.kv_seq_lens_host_values)),
         )
 
 
@@ -499,8 +497,9 @@ def test_dspark_dp_graph_uses_group_wide_complete_blocks(dp_rank: int, sequence_
     assert not static.is_chunked_prefill
     assert static.slot_mapping[sequence_count * 2 :].tolist() == [-1] * (8 - sequence_count * 2)
     assert static.kv_seq_lens.tolist() == [12] * sequence_count + [2] * (4 - sequence_count)
-    assert static.prepared_attention_state.actual_seq_q == [2, 4, 6, 8]
-    assert static.prepared_attention_state.actual_seq_kv == [16] * 4
+    assert isinstance(static.prepared_attention_state, SimpleNamespace)
+    assert static.prepared_attention_state.host.q_cu_seq_lens == [0, 2, 4, 6, 8]
+    assert static.prepared_attention_state.host.kv_seq_lens == [16] * 4
 
 
 def test_dspark_dp_graph_admits_an_idle_rank_full_block() -> None:
@@ -793,7 +792,8 @@ def test_block_draft_graph_compacts_reserved_pages_with_live_lengths(sequence_co
         torch.testing.assert_close(table[row, :count], block_table[row, :count])
         assert not table[row, count:].count_nonzero().item()
     prepared = static.prepared_attention_state
-    assert prepared.actual_seq_kv == [4096] * padded_count
+    assert isinstance(prepared, SimpleNamespace)
+    assert prepared.host.kv_seq_lens == [4096] * padded_count
 
     # Reuse the same storage for a shorter request and clear all old pages.
     smaller = _non_causal_metadata(torch.full((1, 128), 500, dtype=torch.int32))
@@ -803,7 +803,7 @@ def test_block_draft_graph_compacts_reserved_pages_with_live_lengths(sequence_co
     assert table[0, :2].tolist() == [500, 500]
     assert not table[0, 2:].count_nonzero().item()
     assert not table[1:].count_nonzero().item()
-    assert prepared.actual_seq_kv == [4096] * padded_count
+    assert prepared.host.kv_seq_lens == [4096] * padded_count
 
 
 def test_dspark_warmup_captures_once_per_page_capacity_bucket() -> None:
@@ -910,19 +910,20 @@ def test_dspark_graph_replay_preserves_host_capacity_and_updates_device_lengths(
         input_ids, DecodeAclGraphPreparation(first_metadata, 2, page_capacity=4, padded_num_requests=1)
     )
     prepared = entry.static_metadata.prepared_attention_state
-    host_bounds = prepared.actual_seq_kv
+    assert isinstance(prepared, SimpleNamespace)
+    host_bounds = prepared.host.kv_seq_lens
     device_lengths = entry.static_metadata.kv_seq_lens
     assert host_bounds == [16]
 
     for block_cols in (1, 4, 2):
         metadata = _non_causal_metadata(torch.full((1, block_cols), 20, dtype=torch.int32))
         runner._fill_entry(entry, input_ids, positions, metadata, None, decode_metadata=None)
-        assert prepared.actual_seq_kv is host_bounds
+        assert prepared.host.kv_seq_lens is host_bounds
         assert host_bounds == [16]
         assert entry.static_metadata.kv_seq_lens is device_lengths
         assert device_lengths.tolist() == [block_cols * 4]
         assert entry.static_metadata.kv_seq_lens_host_values == [block_cols * 4]
-        assert prepared.query_ends == [2]
+        assert prepared.host.q_cu_seq_lens == [0, 2]
 
 
 def test_dspark_graph_replay_clears_stale_page_table_tail() -> None:

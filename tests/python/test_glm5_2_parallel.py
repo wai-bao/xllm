@@ -429,7 +429,7 @@ def test_glm_indexer_projection_overlap_matches_serial(
             scales.copy_(scale.reshape_as(scales))
 
     ctx = SimpleNamespace(
-        actual_seq_q=[3],
+        q_cu_seq_lens=[0, 3],
         actual_seq_kv=[3],
         cp_context=None,
         index_cache=cache,

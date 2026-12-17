@@ -228,7 +228,10 @@ def _assert_fia_capacity_graphs(
             assert not torch.allclose(expected_tensor, torch.stack(unmasked), rtol=0.01, atol=0.01)
         # Replay prepares a fresh Slot view, so the captured FIA must read
         # this step's Host bound instead of the whole capacity tier.
-        assert by_capacity[capacity].execution_state.paged_attention[graph_rows].kv[:rows] == [host_bound] * rows
+        assert (
+            by_capacity[capacity].execution_state.paged_attention[graph_rows].host.kv_seq_lens[:rows]
+            == [host_bound] * rows
+        )
         compact = by_capacity[capacity].static_metadata.block_table
         torch.testing.assert_close(compact[:rows].cpu(), current_table[:, :capacity])
         assert compact.data_ptr() == addresses[capacity]

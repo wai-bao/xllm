@@ -59,7 +59,7 @@ def test_mla_index_context_accepts_decode_graph_static_metadata() -> None:
         q_cu_seq_lens_host_values=[0, 1, 2],
     )
     backend._block_table_i32 = torch.arange(2, dtype=torch.int32).view(2, 1)
-    backend._mla_actual_seq_q = torch.arange(1, 3, dtype=torch.int32)
+    backend._mla_q_cu_seq_lens = torch.arange(0, 3, dtype=torch.int32)
     backend._mla_actual_seq_kv = torch.arange(1, 3, dtype=torch.int32)
     backend._kv_caches = [LayerCache(key=None, value=None, index=torch.zeros(2, 1, 1))]
     backend._kpool_cache_triton_compatible = (False,)
@@ -266,11 +266,12 @@ def test_build_cp_context_materializes_mla_segment_lengths_on_device() -> None:
     with patch("xllm.python.model_executor.cp_utils._build_cp_indices", return_value=op_result):
         context = build_cp_context([2, 3], [4, 5], 2, 0, device)
 
-    assert context.q_cu_seqlens is q_cu_seqlens
+    assert context.q_cu_seqlens == [0, 2, 5]
+    assert context.kv_cu_seqlens == [0, 4, 9]
     assert context.segment_kv_seq_lens is segment_kv_seq_lens
     assert context.q_cu_seqlens_tensor.dtype == torch.int32
     assert context.q_cu_seqlens_tensor.device == device
-    assert context.q_cu_seqlens_tensor.tolist() == q_cu_seqlens
+    assert context.q_cu_seqlens_tensor.tolist() == context.q_cu_seqlens
     assert context.segment_kv_seq_lens_tensor.dtype == torch.int32
     assert context.segment_kv_seq_lens_tensor.device == device
     assert context.segment_kv_seq_lens_tensor.tolist() == segment_kv_seq_lens
@@ -316,9 +317,9 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
     backend._block_table_i32 = torch.tensor([[0]], dtype=torch.int32)
     nope_cache = torch.zeros(1, 8, 2)
     backend._kv_caches = [SimpleNamespace(key=nope_cache, value=None)]
-    actual_seq_q = torch.tensor([4], dtype=torch.int32)
+    actual_seq_q = torch.tensor([0, 4], dtype=torch.int32)
     actual_seq_kv = torch.tensor([4], dtype=torch.int32)
-    backend._mla_actual_seq_q = actual_seq_q
+    backend._mla_q_cu_seq_lens = actual_seq_q
     backend._mla_actual_seq_kv = actual_seq_kv
     cp_context = SimpleNamespace()
     q_latent = torch.zeros(4, 1, 2)
@@ -347,7 +348,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
     assert sparse_args[7] is None
     assert sparse_args[8] is None
     assert sparse_args[4] is backend._block_table_i32
-    assert sparse_args[5] is actual_seq_q
+    assert torch.equal(sparse_args[5], actual_seq_q[1:])
     assert sparse_args[6] is actual_seq_kv
     torch.testing.assert_close(output, torch.ones_like(q_latent))
 
@@ -372,15 +373,15 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
         SimpleNamespace(key=nope_cache, value=rope_cache),
         SimpleNamespace(key=nope_cache, value=rope_cache),
     ]
-    backend._mla_actual_seq_q = torch.tensor([3, 6], dtype=torch.int32)
+    backend._mla_q_cu_seq_lens = torch.tensor([0, 3, 6], dtype=torch.int32)
     backend._mla_actual_seq_kv = torch.tensor([12, 7], dtype=torch.int32)
 
-    q_cu_seqlens_tensor = torch.tensor([2, 3, 5], dtype=torch.int32)
+    q_cu_seqlens_tensor = torch.tensor([0, 2, 3, 5], dtype=torch.int32)
     segment_kv_seq_lens_tensor = torch.tensor([10, 12, 7], dtype=torch.int32)
     cp_context = SimpleNamespace(
         query_index=torch.tensor([0, 1, 3, 4, 5], dtype=torch.int64),
         segment_seq_indices=torch.tensor([0, 0, 1], dtype=torch.int64),
-        q_cu_seqlens=[2, 3, 5],
+        q_cu_seqlens=[0, 2, 3, 5],
         q_cu_seqlens_tensor=q_cu_seqlens_tensor,
         segment_kv_seq_lens=[10, 12, 7],
         segment_kv_seq_lens_tensor=segment_kv_seq_lens_tensor,
@@ -433,7 +434,7 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
         torch.tensor([[0, 1], [0, 1], [2, 3]], dtype=torch.int32),
     )
     for call in sparse.call_args_list:
-        assert call.args[5] is q_cu_seqlens_tensor
+        assert torch.equal(call.args[5], q_cu_seqlens_tensor[1:])
         assert call.args[6] is segment_kv_seq_lens_tensor
     for output in outputs:
         torch.testing.assert_close(output[cp_context.query_index], torch.ones(5, 1, 2))
@@ -458,8 +459,9 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
         if prepared:
             metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
         backend.prepare(metadata, graph_mode=prepared)
-        assert backend._mla_actual_seq_q.tolist() == [query_width, 2 * query_width]
-        assert backend._mla_actual_seq_q_host == [query_width, 2 * query_width]
+        assert backend._mla_q_cu_seq_lens is not None
+        assert backend._mla_q_cu_seq_lens.tolist() == [0, query_width, 2 * query_width]
+        assert backend._mla_q_cu_seq_lens_host == [0, query_width, 2 * query_width]
         assert backend._mla_max_seqlen_q == query_width
     if prepared:
         metadata.is_chunked_prefill = True
@@ -471,7 +473,7 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
 @pytest.mark.parametrize("separate_rope", [False, True])
 def test_mla_request_attention_checks_kernel_capability(separate_rope: bool) -> None:
     backend = NpuPagedAttentionBackend(2, 1, 8, 0.125, 0, True, torch.device("cpu"), torch.float32)
-    backend._mla_actual_seq_q_host = [3, 6]
+    backend._mla_q_cu_seq_lens_host = [0, 3, 6]
     backend._mla_actual_seq_kv = torch.tensor([4, 7], dtype=torch.int32)
     query = torch.zeros(6, 2, 8)
     query_rope = torch.zeros(6, 2, 4)
