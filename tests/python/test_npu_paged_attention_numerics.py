@@ -355,7 +355,7 @@ def test_slab_full_mapping_size_dispatch_preserves_graph_updates(
     slots = torch.empty(batch, dtype=torch.int32, device=device)
     backend._block_table_i32 = table
     metadata = SimpleNamespace(slot_mapping=slots, has_kv_shard=False)
-    backend._metadata = metadata
+    backend._full_slots = slots
     context = ForwardContext(backend, device, metadata, backend._kv_caches, execution_state=AclGraphExecutionState({}))
     native = shared_full_indices_out
     fused_calls: list[int] = []
@@ -439,6 +439,7 @@ def test_prepared_slab_replay_reads_current_maps_into_each_graph_entry() -> None
         metadata = SimpleNamespace(
             block_table=torch.tensor([[1, 0, -1], [2, 0, -1]], dtype=torch.int32, device=device),
             slot_mapping=torch.tensor([129, -1], dtype=torch.int32, device=device),
+            q_cu_seq_lens=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=[0, 1, 2],
             kv_seq_lens=torch.tensor([6, 4], dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[6, 4],
@@ -1267,6 +1268,7 @@ def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
     for _ in range(2):
         metadata = SimpleNamespace(
             slot_mapping=torch.full((batch * width,), -1, dtype=torch.int32, device=device),
+            q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=[0, width, 2 * width],
             block_table=table_host.to(device),
             kv_seq_lens=torch.full((batch,), width, dtype=torch.int32, device=device),
@@ -1347,6 +1349,7 @@ def test_live_device_attention_excludes_rejected_kv_tail(graph: bool) -> None:
     backend.bind_kv_caches([LayerCache(key=key, value=value)])
     metadata = SimpleNamespace(
         slot_mapping=torch.zeros(2, device=device, dtype=torch.int32),
+        q_cu_seq_lens=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
         q_cu_seq_lens_host_values=[0, 1, 2],
         block_table=torch.tensor([[0], [1]], device=device, dtype=torch.int32),
         kv_seq_lens=lengths,
@@ -1450,6 +1453,7 @@ def test_refreshed_attention_hidden_matches_reexecuted_first_body(draft_width: i
         backend.bind_kv_caches([LayerCache(key=key, value=value)])
         metadata = SimpleNamespace(
             slot_mapping=torch.zeros(count, device=device, dtype=torch.int32),
+            q_cu_seq_lens=torch.tensor(list(range(count + 1)), dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=list(range(count + 1)),
             block_table=torch.tensor(table, device=device, dtype=torch.int32).view(count, 1),
             kv_seq_lens=lengths,

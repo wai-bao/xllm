@@ -116,12 +116,11 @@ def _assert_fia_capacity_graphs(
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        mask: torch.Tensor,
         prepared: _PreparedPagedAttention,
-        block_size: int,
     ) -> torch.Tensor:
-        output = bounded_attention(query, key, value, mask, prepared, block_size)
+        output = bounded_attention(query, key, value, prepared)
         if get_forward_context().acl_graph is not None:
+            (mask,) = backend._fia_visibility._live.values()
             captured_owners.append(tuple(weakref.ref(tensor) for tensor in (query, mask, output)))
         return output
 

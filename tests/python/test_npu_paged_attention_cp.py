@@ -22,7 +22,7 @@ import torch
 
 from xllm.python import kernels
 from xllm.python.attention import npu_paged_attention
-from xllm.python.attention.backend import LayerCache
+from xllm.python.attention.backend import LayerCache, SharedKVCacheLayout
 from xllm.python.attention.npu_paged_attention import (  # noqa: E402
     NpuPagedAttentionBackend,
     _build_stable_sfa_page_layout,
@@ -48,6 +48,30 @@ def test_decode_prepare_does_not_require_cp_metadata_fields() -> None:
     assert backend._kv_owner_representatives is None
     assert backend._materialized_block_table is None
     assert backend._sfa_page_layout is None
+
+
+def test_mirrored_attention_binds_read_pages_and_write_slots_together() -> None:
+    backend = NpuPagedAttentionBackend(2, 1, 8, 0.125, 0, False, torch.device("cpu"), torch.float32)
+    backend._shared_kv_layout = SharedKVCacheLayout(128, 8, 4, 8, 2, 32, 262144, bank_bytes=1048576)
+    metadata = SimpleNamespace(
+        is_prefill=False,
+        is_chunked_prefill=False,
+        slot_mapping=torch.tensor([128, 129], dtype=torch.int32),
+        block_table=torch.tensor([[1]], dtype=torch.int32),
+        q_cu_seq_lens=torch.tensor([0, 2], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 2],
+        kv_seq_lens_host_values=[2],
+        shared_full_block_table=torch.tensor([[7]], dtype=torch.int32),
+        shared_full_slot_mapping=torch.tensor([896, 897], dtype=torch.int32),
+    )
+    prepared = backend.prepare_metadata(metadata)
+    metadata.prepared_attention_state = prepared
+    backend.prepare(metadata)
+    assert backend.indexer_block_table() is metadata.shared_full_block_table
+    assert backend._full_slot_mapping() is metadata.shared_full_slot_mapping
+    metadata.shared_full_slot_mapping = None
+    with pytest.raises(ValueError, match="native final"):
+        backend.prepare_metadata(metadata)
 
 
 def test_mla_index_context_accepts_decode_graph_static_metadata() -> None:

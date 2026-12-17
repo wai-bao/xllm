@@ -132,7 +132,6 @@ def test_prepare_metadata_preserves_active_dcp_forward(
     assert backend._sfa_metadata is active_context
     assert backend._local_slot_mapping is active_slots
     assert torch.equal(backend._builder.dcp_local_seq_lens_buf, builder_lengths)
-    assert hasattr(prepared, "slot_mapping")
     assert prepared.slot_mapping is candidate.slot_mapping
     assert prepared.block_table is candidate.block_table
     assert prepared.device.q_cu_seq_lens is candidate.q_cu_seq_lens

@@ -87,12 +87,22 @@ class _AttentionDeviceLengths:
 
 
 @dataclass(frozen=True, slots=True)
-class _PreparedMlaAttention:
-    # Keep final input views and private Host values for one eager Slot.
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
+class _PreparedAttention:
     host: _AttentionHostLengths
     device: _AttentionDeviceLengths
+    # Read pages and write slots must address the same cache view.
+    block_table: torch.Tensor | None
+    slot_mapping: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedPagedAttention(_PreparedAttention):
+    kv_capacity: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedMlaAttention(_PreparedAttention):
+    block_table: torch.Tensor
     is_prefill: bool
     is_chunked_prefill: bool
     has_kv_shard: bool = False
@@ -186,16 +196,6 @@ def _build_stable_sfa_page_layout(
 
 
 @dataclass(frozen=True, slots=True)
-class _PreparedPagedAttention:
-    block_table: torch.Tensor | None
-    host: _AttentionHostLengths
-    device: _AttentionDeviceLengths
-    kv_capacity: int = 0
-    shared_full_block_table: torch.Tensor | None = None
-    shared_full_slot_mapping: torch.Tensor | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class PagedAttentionGraphState:
     """One entry's paged attention buffers and captured Host parameter lists."""
 
@@ -279,8 +279,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._shared_kv_layout: SharedKVCacheLayout | None = None
         self._shared_full_block_tables: dict[int, torch.Tensor] = {}
         self._shared_full_slot_mappings: dict[int, torch.Tensor] = {}
-        self._shared_full_slot_mapping_source: torch.Tensor | None = None
-        self._direct_full_slot_mapping: torch.Tensor | None = None
+        self._full_slots: torch.Tensor | None = None
         self._shared_full_row_table: CacheRowTable | None = None
         self._shared_full_layer_ids: tuple[int, ...] = ()
         self._active_full_layer: int | None = None
@@ -437,7 +436,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         """Borrow final metadata views; dummy warmup may allocate padding views."""
         if getattr(metadata, "has_kv_shard", False):
             raise ValueError("prepared paged metadata requires unsharded attention")
-        block_table = metadata.block_table
+        if self._is_mla:
+            block_table, slot_mapping = metadata.block_table, metadata.slot_mapping
+        else:
+            block_table, slot_mapping = self._full_addresses(metadata)
         q_offsets = execution_q_cu_seq_lens(metadata)
         if not q_offsets or q_offsets[0] != 0:
             raise ValueError("prepared query offsets must start at zero")
@@ -447,17 +449,17 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         if block_table is not None:
             if block_table.dtype != torch.int32 or not block_table.is_contiguous():
                 raise ValueError("prepared block table must already be contiguous int32")
-            if block_table.shape[0] != batch_size:
+            if block_table.ndim != 2 or block_table.shape[0] != batch_size:
                 raise ValueError("prepared block table must match the batch")
             if kv_lengths is None or len(kv_lengths) != batch_size:
                 raise ValueError("prepared host KV lengths must match the batch")
             actual_seq_kv = list(kv_lengths)
+        host = _AttentionHostLengths(list(q_offsets), actual_seq_kv)
         if self._is_mla:
             if block_table is None:
                 raise ValueError("prepared MLA requires a block table for every forward type")
             query_tensor = metadata.q_cu_seq_lens
             kv_tensor = metadata.kv_seq_lens
-            slot_mapping = metadata.slot_mapping
             if kv_tensor is None:
                 raise ValueError("prepared MLA requires device KV lengths")
             for tensor in (query_tensor, kv_tensor, slot_mapping):
@@ -472,7 +474,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             return _PreparedMlaAttention(
                 block_table=block_table,
                 slot_mapping=slot_mapping,
-                host=_AttentionHostLengths(list(q_offsets), actual_seq_kv),
+                host=host,
                 device=_AttentionDeviceLengths(query_tensor, kv_tensor),
                 is_prefill=metadata.is_prefill,
                 is_chunked_prefill=metadata.is_chunked_prefill,
@@ -499,14 +501,12 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if not 0 < page_count <= block_table.shape[1]:
                 raise ValueError("prepared block attention exceeds block-table capacity")
             kv_capacity = page_count * self.page_size
-        shared_full_table, shared_full_slots = self._direct_full_addresses(metadata, block_table)
         return _PreparedPagedAttention(
-            block_table,
-            host=_AttentionHostLengths(list(q_offsets), actual_seq_kv),
+            block_table=block_table,
+            slot_mapping=slot_mapping,
+            host=host,
             device=_AttentionDeviceLengths(metadata.q_cu_seq_lens, lengths),
             kv_capacity=kv_capacity,
-            shared_full_block_table=shared_full_table,
-            shared_full_slot_mapping=shared_full_slots,
         )
 
     def prepare(
@@ -562,9 +562,12 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         # Unbind the previous entry without clearing its cached layer views.
         self._shared_full_block_tables = {}
         self._shared_full_slot_mappings = {}
-        self._shared_full_slot_mapping_source = None
-        self._direct_full_slot_mapping = None
-        q_offsets = execution_q_cu_seq_lens(metadata)
+        self._full_slots = None
+        q_offsets = (
+            prepared.host.q_cu_seq_lens
+            if isinstance(prepared, _PreparedAttention)
+            else execution_q_cu_seq_lens(metadata)
+        )
         if not self._is_mla:
             self._paged_prefill = (
                 metadata.is_prefill
@@ -590,7 +593,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 max_query_len(q_offsets) if prepared.is_prefill or prepared.is_chunked_prefill else q_offsets[1]
             )
             self._mla_max_seqlen_k = (
-                _mla_graph_max_seqlen_k(prepared.block_table, self.page_size)
+                _mla_graph_max_seqlen_k(prepared.block_table, self.logical_page_size)
                 if graph_mode
                 else max(prepared.host.kv_seq_lens)
             )
@@ -614,10 +617,11 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             # graph entry, so keeping it here does not create an ownership
             # cycle.
             self._metadata = metadata
-            self._block_table_i32 = self._translate_full_block_table(self._prepared_full_block_table(prepared))
-            if self._shared_kv_layout is not None and self._shared_kv_layout.bank_bytes:
-                self._direct_full_slot_mapping = prepared.shared_full_slot_mapping
-            if prepared.device.kv_seq_lens is not None and not graph_mode:
+            self._block_table_i32 = (
+                self._translate_full_block_table(prepared.block_table) if prepared.block_table is not None else None
+            )
+            self._full_slots = prepared.slot_mapping
+            if self._block_table_i32 is not None and prepared.device.kv_seq_lens is not None and not graph_mode:
                 self._block_table_i32 = self._block_table_i32[:, : prepared.kv_capacity // self.page_size].contiguous()
             self._prepare_shared_full_tables(update=update_shared_full_tables)
             q_cu_seq_lens_host = prepared.host.q_cu_seq_lens
@@ -644,10 +648,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 self._paged_graph_state = None
             return None
         graph_prefill = graph_mode and (metadata.is_prefill or metadata.is_chunked_prefill)
-        block_table = metadata.block_table
-        direct_table, direct_slots = self._direct_full_addresses(metadata, block_table)
-        if direct_table is not None:
-            block_table = direct_table
+        if self._is_mla:
+            block_table = metadata.block_table
+        else:
+            block_table, self._full_slots = self._full_addresses(metadata)
         kv_seq_lens = metadata.kv_seq_lens
         q_cu_seq_lens_host = list(q_offsets)
         kv_seq_lens_host_values: list[int] | None = getattr(metadata, "kv_seq_lens_host_values", None)
@@ -662,7 +666,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if len(paged_seq_kv) != num_requests or (not graph_prefill and len(paged_seq_q) != num_requests + 1):
                 raise RuntimeError("host query offsets and KV lengths must match the block table")
         self._metadata = metadata
-        self._direct_full_slot_mapping = direct_slots
         self._prefill_q_cu_seq_lens = None if self._is_mla else q_cu_seq_lens_host
         self._paged_q_cu_seq_lens = paged_seq_q
         self._actual_seq_kv = paged_seq_kv
@@ -927,9 +930,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 raise NotImplementedError(
                     "non-MLA Python CP does not support chunked prefill with an existing KV prefix"
                 )
-            return self._prefill_cp(q_3d, k_3d, v_3d, metadata, cp_context, k_cache, v_cache)
+            return self._prefill_cp(q_3d, k_3d, v_3d, cp_context, k_cache, v_cache)
 
-        reshape_paged_cache(self._full_slot_mapping(metadata), k_3d, v_3d, k_cache, v_cache)
+        reshape_paged_cache(self._full_slot_mapping(), k_3d, v_3d, k_cache, v_cache)
 
         if self._paged_prefill:
             return self._prefill(
@@ -1639,7 +1642,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         cache_key = self._active_full_layer if translate else None
         table = self._windowed_block_tables.get(cache_key)
         if table is None:
-            source = cast("torch.Tensor", self._prepared_full_block_table(prepared))
+            source = cast("torch.Tensor", prepared.block_table)
             lengths = cast("torch.Tensor", prepared.device.kv_seq_lens)
             width = prepared.host.q_cu_seq_lens[1]
             page_size = self.page_size
@@ -1669,7 +1672,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         context = get_forward_context()
         graph_context = context.acl_graph
         assert context.execution_state is not None
-        translated_table = self._translate_full_block_table(self._prepared_full_block_table(prepared))
+        assert prepared.block_table is not None
+        translated_table = self._translate_full_block_table(prepared.block_table)
 
         state_key = (
             (query.shape[0], self._active_full_layer)
@@ -1839,7 +1843,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         q_3d: torch.Tensor,
         k_3d: torch.Tensor,
         v_3d: torch.Tensor,
-        metadata: AttentionMetadata,
         cp_context: CpContext,
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
@@ -1861,7 +1864,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
 
         # Persist the full global-order KV into this rank's paged cache.
         reshape_paged_cache(
-            self._full_slot_mapping(metadata),
+            self._full_slot_mapping(),
             kv_global_k.contiguous(),
             kv_global_v.contiguous(),
             k_cache,
@@ -1999,12 +2002,14 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
     # Helpers
     # ------------------------------------------------------------------
 
-    def _direct_full_addresses(
-        self, metadata: AttentionMetadata, logical_table: torch.Tensor | None
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    def _full_addresses(self, metadata: AttentionMetadata) -> tuple[torch.Tensor | None, torch.Tensor]:
+        logical_table = metadata.block_table
         layout = self._shared_kv_layout
         if layout is None or not layout.bank_bytes:
-            return None, None
+            slots = metadata.local_slot_mapping if getattr(metadata, "has_kv_shard", False) else metadata.slot_mapping
+            if slots is None:
+                raise RuntimeError("Full attention cache writes require a slot mapping")
+            return logical_table, slots
         table = getattr(metadata, "shared_full_block_table", None)
         slots = getattr(metadata, "shared_full_slot_mapping", None)
         if table is None and slots is None and len(metadata.q_cu_seq_lens_host_values) == 1:
@@ -2028,14 +2033,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         ):
             raise ValueError("shared Full addresses must be final contiguous int32 views aligned with the batch")
         return table, slots
-
-    def _prepared_full_block_table(self, prepared: _PreparedPagedAttention) -> torch.Tensor | None:
-        layout = self._shared_kv_layout
-        if layout is not None and layout.bank_bytes:
-            if prepared.shared_full_block_table is None or prepared.shared_full_slot_mapping is None:
-                raise ValueError("prepared mirrored Full attention requires native final addresses")
-            return prepared.shared_full_block_table
-        return prepared.block_table
 
     def _translate_full_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
         layout = self._shared_kv_layout
@@ -2079,20 +2076,13 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 execution_state.shared_full_layer_views[key] = views
             return buffer, views
 
-        metadata = self._metadata
-        slot_mapping = (
-            getattr(metadata, "local_slot_mapping", None)
-            if getattr(metadata, "has_kv_shard", False)
-            else getattr(metadata, "slot_mapping", None)
-        )
+        slot_mapping = self._full_slots
         tables = None
         if block_table is not None:
             shape = (len(self._shared_full_layer_ids), *block_table.shape)
             tables, self._shared_full_block_tables = _layer_buffers("SHARED_FULL_BLOCK_TABLES", block_table, shape)
         if slot_mapping is None:
-            if update and tables is not None:
-                layout.full_block_table(block_table, rows, out=tables)
-            return
+            raise RuntimeError("shared Full attention requires a slot mapping")
         shape = (len(self._shared_full_layer_ids), *slot_mapping.shape)
         mappings, self._shared_full_slot_mappings = _layer_buffers("SHARED_FULL_SLOT_MAPPINGS", slot_mapping, shape)
         if update:
@@ -2122,27 +2112,21 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 if tables is not None:
                     layout.full_block_table(block_table, rows, out=tables)
                 layout.full_slot_mapping(slot_mapping, rows, out=mappings)
-        self._shared_full_slot_mapping_source = slot_mapping
 
-    def _full_slot_mapping(self, metadata: AttentionMetadata) -> torch.Tensor:
-        slot_mapping = metadata.local_slot_mapping if metadata.has_kv_shard else metadata.slot_mapping
+    def _full_slot_mapping(self) -> torch.Tensor:
+        slot_mapping = self._full_slots
         if slot_mapping is None:
             raise RuntimeError("Full attention cache writes require a slot mapping")
-        if self._direct_full_slot_mapping is not None:
-            return self._direct_full_slot_mapping
         layout = self._shared_kv_layout
-        if layout is None:
+        if layout is None or layout.bank_bytes:
             return slot_mapping
-        if slot_mapping is self._shared_full_slot_mapping_source:
+        physical_block_ids = None
+        if layout.num_slabs and self._active_full_layer is not None:
             prepared = self._shared_full_slot_mappings.get(self._active_full_layer)
             if prepared is not None:
                 return prepared
-        rows = (
-            self._kv_caches[self._active_full_layer].full_block_rows
-            if layout.num_slabs and self._active_full_layer is not None
-            else None
-        )
-        translated = layout.full_slot_mapping(slot_mapping, rows)
+            physical_block_ids = self._kv_caches[self._active_full_layer].full_block_rows
+        translated = layout.full_slot_mapping(slot_mapping, physical_block_ids)
         return copy_into_execution_buffer(
             ("SHARED_FULL_SLOT_MAPPING", self._active_full_layer, tuple(translated.shape)), translated
         )

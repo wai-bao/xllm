@@ -132,8 +132,6 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             # MTP's Device-updated lengths and slots remain live on every replay.
             slot_mapping = prepared.slot_mapping
             kv_seq_lens = prepared.device.kv_seq_lens
-            if graph_mode:
-                self._mla_max_seqlen_k = prepared.block_table.shape[1] * self.logical_page_size
         else:
             slot_mapping = metadata.slot_mapping
             kv_seq_lens = metadata.kv_seq_lens
@@ -222,7 +220,6 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
         # Captured Device operators refresh these entry-owned DCP buffers from
         # the live Slot inputs during replay; do not enqueue the same work here.
         super().prepare(metadata, graph_mode=True)
-        self._mla_max_seqlen_k = block_count * self.logical_page_size
         self._local_slot_mapping = local_slots
         self._expanded_indexer_block_table = expanded_block_table
         self._sfa_metadata = AscendSFADCPMetadata(
