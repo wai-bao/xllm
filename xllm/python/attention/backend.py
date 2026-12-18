@@ -17,6 +17,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields
+from itertools import pairwise
 from math import gcd, lcm
 from typing import TYPE_CHECKING, Protocol, TypeGuard
 
@@ -643,6 +644,27 @@ def normalize_layer_caches(caches: Sequence[LayerCacheInput]) -> list[LayerCache
     return normalized
 
 
+def max_query_len(q_cu_seq_lens: Sequence[int]) -> int:
+    return max((end - start for start, end in pairwise(q_cu_seq_lens)), default=0)
+
+
+def uniform_q_len(q_cu_seq_lens: Sequence[int]) -> int:
+    if len(q_cu_seq_lens) < 2:
+        return 0
+    width = q_cu_seq_lens[1]
+    return width if width > 0 and all(offset == i * width for i, offset in enumerate(q_cu_seq_lens)) else 0
+
+
+def execution_q_cu_seq_lens(metadata: ExecutionMetadataSource) -> Sequence[int]:
+    graph_offsets: Sequence[int] | None = getattr(metadata, "graph_q_cu_seq_lens_host_values", None)
+    if graph_offsets:
+        return graph_offsets
+    offsets = metadata.q_cu_seq_lens_host_values
+    if len(offsets) == 1 and metadata.q_cu_seq_lens.numel() == 2:
+        return (0, 1)
+    return offsets
+
+
 class ExecutionMetadataSource(Protocol):
     slot_mapping: torch.Tensor
     q_cu_seq_lens: torch.Tensor
@@ -669,7 +691,6 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     paged_kv_indptr: torch.Tensor
     paged_kv_indices: torch.Tensor
     paged_kv_last_page_len: torch.Tensor
-    kv_cu_seq_lens: torch.Tensor | None
     kv_seq_lens_host: torch.Tensor | None
     kv_seq_lens_host_values: list[int] | None
     new_cache_slots_host_values: list[int] | None
@@ -727,11 +748,11 @@ class MlaIndexContext:
 
     index_cache: torch.Tensor
     slot_mapping: torch.Tensor
-    block_table: torch.Tensor | None
-    actual_seq_q: torch.Tensor
-    actual_seq_kv: torch.Tensor
+    block_table: torch.Tensor
+    q_cu_seq_lens: torch.Tensor
+    kv_seq_lens: torch.Tensor
     index_cache_scale: torch.Tensor | None
-    get_quant_indexer_metadata: Callable[[int, int, int, int], torch.Tensor]
+    get_quant_indexer_metadata: Callable[[torch.Tensor, int], torch.Tensor]
     update_index_cache: Callable[[torch.Tensor, torch.Tensor | None], None]
     materialize_index_cache: Callable[
         [],
@@ -739,9 +760,6 @@ class MlaIndexContext:
     ]
     # Optional model-side CP plan for packed local query segments.
     cp_context: CpContext | None = None
-    # Host-planned KV lengths, when the model needs a shape bound without
-    # synchronizing the device sequence-length tensor.
-    actual_seq_kv_host: Sequence[int] | None = None
 
 
 @dataclass(frozen=True)

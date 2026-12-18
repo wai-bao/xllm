@@ -113,7 +113,6 @@ for name, mutates, aliases in (
     ("sparse_attn_sharedkv", (), False),
     ("sparse_attn_sharedkv_metadata", (), False),
     ("sparse_flash_attention_lse", (), False),
-    ("sparse_flash_attention_lse_out", ("attention_output",), True),
     ("quant_lightning_indexer", (), False),
     ("quant_lightning_indexer_metadata", (), False),
     ("scatter_nd_update", ("value",), False),

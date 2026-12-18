@@ -35,7 +35,6 @@ from xllm.python.attention.csa2_attention import (
     Csa2LayerContext,
     CSA2SharedRuntime,
     _cache_slots,
-    _indexer_score,
     _select_candidate_blocks,
     _window_visible_idxs,
     apply_interleaved_rope,
@@ -1005,7 +1004,6 @@ def _make_csa2_backend(
         n_layers=cfg.n_layers,
         index_topk=cfg.index_topk,
         index_n_heads=cfg.index_n_heads,
-        index_head_dim=cfg.index_head_dim,
         rope_head_dim=cfg.qk_rope_head_dim,
         kv_source_layer_ids=list(cfg.kv_source_layer_ids),
         index_source_layer_ids=list(cfg.index_source_layer_ids),
@@ -1035,8 +1033,8 @@ def test_csa2_prepares_private_and_committed_queries_of_the_same_width(width: in
     token_shape = committed.prepare_metadata(metadata)
     assert request_shape.device_block_tables[0] is request_table
     assert token_shape.device_block_tables[0] is token_table
-    assert request_shape.query_offsets.tolist() == [0, width, 2 * width]
-    assert token_shape.query_offsets.tolist() == list(range(2 * width + 1))
+    assert request_shape.q_cu_seq_lens.tolist() == [0, width, 2 * width]
+    assert token_shape.q_cu_seq_lens.tolist() == list(range(2 * width + 1))
 
 
 def test_csa2_acl_graph_capacity_is_checked_at_construction(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1309,13 +1307,15 @@ def test_decoder_replay_cut_preserves_global_kv_and_writes_only_tail_swa(layer_i
             context = ForwardContext(backend, device, metadata, caches)
             if x is fresh:
                 prior_swa = cache.swa.clone()
-                mapping = backend._cache_mappings[layer_id][1]
+                mapping = backend._cache_mappings[layer_id]
                 slots = metadata.dsa_metadata.slot_mappings[layer_id][mapping.ori_cache_idx][rows]
             with forward_context(context):
                 if replay and x is fresh:
                     cut.prepare_decoder_replay_kv(x, positions, cos_sin)
-                    replay = backend.prepare_decoder_swa_replay(metadata.dsa_metadata, tail_lengths, rows, [11, 5])
-                    with backend.decoder_swa_replay(replay) as tail:
+                    plan = backend.prepare_decoder_swa_replay(
+                        metadata.dsa_metadata, list(accumulate(tail_lengths, initial=0)), rows, [11, 5]
+                    )
+                    with backend.decoder_swa_replay(plan) as tail:
                         tail_context = replace(context, metadata=SimpleNamespace(dsa_metadata=tail))
                         with forward_context(tail_context):
                             output = cut(x.index_select(0, rows), positions.index_select(0, rows), cos_sin)
@@ -1472,21 +1472,7 @@ def test_compressor_math() -> None:
     assert layer_caches[4].compress_score_state is None
 
 
-def test_indexer_scoring() -> None:
-    torch.manual_seed(21)
-    q = torch.randn(4, 3, 32)
-    index_k = torch.randn(6, 32)
-    weights = torch.randn(4, 3)
-    score = _indexer_score(q, index_k, weights)
-    manual = torch.einsum("shd,td->sht", q, index_k).relu_() * weights.unsqueeze(-1)
-    assert torch.allclose(score, manual.sum(dim=1), atol=1e-5)
-
-    lm = _make_forward_lm(torch.float32, seed=22)
-    layer = lm.model.layers[2].self_attn
-    x = torch.randn(4, lm.cfg.hidden_size)
-    scale = layer.indexer.head_dim**-0.5 * layer.indexer.n_heads**-0.5
-    assert torch.allclose(layer.indexer_weights(x), layer.indexer.weights_proj(x) * scale)
-
+def test_candidate_blocks_ignore_masked_scores() -> None:
     score_pool = torch.tensor(
         [[1.0, 2.0, float("-inf"), float("-inf"), 3.0, 4.0, float("-inf"), float("-inf"), float("-inf"), float("-inf")]]
     )
@@ -1506,7 +1492,7 @@ def test_indexer_causal_visibility_and_candidate_pool() -> None:
     index_cache = torch.randn(1, _TOKEN_BLOCK_SIZE, cfg.index_head_dim) * 0.5
     shared = CSA2SharedRuntime(
         index_cache=index_cache,
-        index_block_table=torch.tensor([[0]], dtype=torch.int32),
+        key_block_table=torch.tensor([[0]], dtype=torch.int32),
         compress_ratio=2,
     )
     q_len, ctx_len = 8, 8
@@ -1531,7 +1517,7 @@ def test_indexer_causal_visibility_and_candidate_pool() -> None:
     layer4 = lm.model.layers[4].self_attn
     shared4 = CSA2SharedRuntime(
         index_cache=torch.randn(1, _TOKEN_BLOCK_SIZE, cfg.index_head_dim) * 0.5,
-        index_block_table=torch.tensor([[0]], dtype=torch.int32),
+        key_block_table=torch.tensor([[0]], dtype=torch.int32),
         compress_ratio=1,
     )
     backend._run_indexer(layer4, ctx, dsa, shared4)
@@ -1540,12 +1526,7 @@ def test_indexer_causal_visibility_and_candidate_pool() -> None:
     layer5 = lm.model.layers[5].self_attn
     pool = torch.zeros(1, ctx_len, dtype=torch.bool)
     pool[0, [1, 3, 4, 6]] = True
-    shared5 = CSA2SharedRuntime(
-        index_cache=shared4.index_cache,
-        index_block_table=shared4.index_block_table,
-        compress_ratio=1,
-        candidates=[pool],
-    )
+    shared4.candidates = [pool]
     ctx_late = Csa2LayerContext(
         x=torch.randn(1, cfg.hidden_size),
         qr=torch.randn(1, cfg.q_lora_rank),
@@ -1553,13 +1534,13 @@ def test_indexer_causal_visibility_and_candidate_pool() -> None:
         cos_sin_cache=cos_sin,
     )
     dsa = backend._builder.build([], [ctx_len], [0, 1], ctx_late.positions)
-    backend._run_indexer(layer5, ctx_late, dsa, shared5)
-    picks = cast("torch.Tensor", shared5.topk_idxs)[0, 0]
+    backend._run_indexer(layer5, ctx_late, dsa, shared4)
+    picks = cast("torch.Tensor", shared4.topk_idxs)[0, 0]
     assert (picks[picks >= 0] - (cfg.sliding_window + 1)).tolist() == [1, 3, 4, 6]
 
     backend.index_topk = 512
-    backend._run_indexer(layer5, ctx_late, dsa, shared5)
-    picks_wide = cast("torch.Tensor", shared5.topk_idxs)[0, 0]
+    backend._run_indexer(layer5, ctx_late, dsa, shared4)
+    picks_wide = cast("torch.Tensor", shared4.topk_idxs)[0, 0]
     assert picks_wide.numel() == ctx_len
     assert (picks_wide[picks_wide >= 0] - (cfg.sliding_window + 1)).tolist() == [1, 3, 4, 6]
     assert (picks_wide == -1).sum().item() == ctx_len - 4
@@ -2468,7 +2449,6 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
         num_heads=32,
         index_topk=512,
         index_n_heads=32,
-        index_head_dim=128,
         rope_head_dim=64,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
@@ -2501,8 +2481,7 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
         fixed_dp_graph_layout=True,
     )
     inputs = torch.arange(6)
-    entry = None
-    for anchor, ring_width in ((2047, 3), (30161, 236), (127, 3)):
+    for step, (anchor, ring_width) in enumerate(((2047, 3), (30161, 236), (127, 3))):
         positions = inputs + anchor
         pages = (anchor + 6 + 127) // 128
         ring = torch.arange(11, 11 + ring_width, dtype=torch.int32).unsqueeze(0)
@@ -2521,21 +2500,20 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
         )
         preparation = runner.prepare_execution(inputs, metadata)
         assert preparation is not None
-        if entry is None:
+        if step == 0:
             entry = runner._allocate_entry(inputs, preparation, slot=0)
             static = entry.static_metadata
             static.dsa_graph_token_capacity = runner.max_model_len
             tables = static.multi_block_tables
-            prepared = static.prepared_attention_state
         runner._fill_entry(
             entry, inputs, positions, preparation.metadata, None, decode_metadata=preparation.decode_metadata
         )
         assert entry.static_positions.tolist() == [*positions.tolist(), 0, 0]
         assert entry.static_input_ids.tolist() == [*inputs.tolist(), 0, 0]
-        dsa = backend._build_prepared_graph_metadata(static, prepared)
-        assert dsa.seq_lens.tolist() == [*(positions + 1).tolist(), 0, 0]
+        dsa = backend._build_dsa_metadata_for_forward(entry.static_metadata)
+        assert dsa.kv_seq_lens.tolist() == [*(positions + 1).tolist(), 0, 0]
         for layer, first_page in ((0, 11), (2, 21)):
-            slots = dsa.slot_mappings[layer][backend._cache_mappings[layer][1].ori_cache_idx]
+            slots = dsa.slot_mappings[layer][backend._cache_mappings[layer].ori_cache_idx]
             expected = (first_page + positions // 128 % ring_width) * 128 + positions % 128
             assert slots.tolist() == [*expected.tolist(), -1, -1]
         assert dsa.block_tables[0][0].data_ptr() == tables[1].data_ptr()
@@ -2550,7 +2528,7 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
     preparation = runner.prepare_execution(inputs, metadata)
     assert preparation is not None
     runner._fill_entry(entry, inputs, inputs, preparation.metadata, None, decode_metadata=preparation.decode_metadata)
-    assert backend._build_prepared_graph_metadata(static, prepared).seq_lens.tolist() == [0] * 8
+    assert backend._build_dsa_metadata_for_forward(entry.static_metadata).kv_seq_lens.tolist() == [0] * 8
     assert all(table[:, 0].count_nonzero() == 0 for table in tables)
 
 
@@ -2573,17 +2551,17 @@ def test_csa2_graph_metadata_reuses_tables_with_live_positions_and_lengths(decod
     )
     prepared = backend.prepare_metadata(metadata)
     first = backend._build_prepared_graph_metadata(metadata, prepared)
-    assert first.seq_lens.tolist() == [page, 0]
-    mapping = backend._cache_mappings[0][1]
+    assert first.kv_seq_lens.tolist() == [page, 0]
+    mapping = backend._cache_mappings[0]
     assert first.slot_mappings[0][mapping.ori_cache_idx].tolist() == [4 * page - 1, -1]
 
     metadata.kv_seq_lens[0] += 1
     metadata.dsa_positions[0] += 1
     next_step = backend._build_prepared_graph_metadata(metadata, prepared)
-    assert next_step.seq_lens.tolist() == [page + 1, 0]
+    assert next_step.kv_seq_lens.tolist() == [page + 1, 0]
     assert next_step.slot_mappings[0][mapping.ori_cache_idx].tolist() == [4 * page, -1]
     if decoder_swa_start_layer is not None:
-        mapping = backend._cache_mappings[decoder_swa_start_layer][1]
+        mapping = backend._cache_mappings[decoder_swa_start_layer]
         assert first.slot_mappings[decoder_swa_start_layer][mapping.ori_cache_idx].tolist() == [6 * page - 1, -1]
         assert next_step.slot_mappings[decoder_swa_start_layer][mapping.ori_cache_idx].tolist() == [6 * page, -1]
 
@@ -2644,8 +2622,8 @@ def test_prefill_swa_pack_reuses_page_layout_across_distinct_layer_caches() -> N
     backend = _make_csa2_backend(cfg)
     lengths = [21, 129, 3, 1]
     metadata = SimpleNamespace(
-        seq_lens_q_host=lengths,
-        seq_lens_kv_host=[297, 129, 132, 0],
+        q_cu_seq_lens_host_values=list(accumulate(lengths, initial=0)),
+        kv_seq_lens_host_values=[297, 129, 132, 0],
         swa_history_floors=(0, 0, 128, 0),
     )
     kv = torch.randn(sum(lengths), 1024).to(torch.bfloat16)[:, ::2]
@@ -2727,7 +2705,14 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
     shared = CSA2SharedRuntime(key_cache=cache, key_block_table=table)
     topk = torch.tensor([[[-1], [cfg.sliding_window + length], [cfg.sliding_window + length]]], dtype=torch.int32)
     query = torch.zeros(length, cfg.n_heads, cfg.head_dim)
-    actual = backend._csa2_attention(query, torch.ones(length, cfg.head_dim), layer, dsa, topk, shared)
+    shared.topk_idxs = topk
+    actual = backend._csa2_attention(
+        query,
+        torch.ones(length, cfg.head_dim),
+        layer,
+        dsa,
+        shared,
+    )
     expected = torch.tensor([1.0, 5.0 / 3.0, 1.5])[:, None, None].expand_as(actual)
     torch.testing.assert_close(actual, expected)
 
@@ -2760,9 +2745,7 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
         dsa_graph_token_capacity=8,
     )
     dsa = backend._build_dsa_metadata_for_forward(metadata)
-    assert dsa.seq_lens.tolist() == [0] * rows
-    assert dsa.seq_lens_q.tolist() == [1] * rows
-    assert dsa.start_pos.tolist() == [-1] * rows
+    assert dsa.kv_seq_lens.tolist() == [0] * rows
     for layer_slots in dsa.slot_mappings:
         for slots in layer_slots:
             assert torch.all(slots == -1)
@@ -2825,7 +2808,7 @@ def test_engram_flat_verify_rows_match_sequence_hashes(query_lengths: tuple[int,
         torch.cat(slots),
         torch.cat(tables),
         block_size,
-        unit_query_rows=offsets[:-1] if prepared_rows else None,
+        query_aligned=prepared_rows,
     )
     torch.testing.assert_close(actual, torch.cat(expected))
     torch.testing.assert_close(state._cache[torch.cat(slots).long()], state.token_map[tokens].int())
@@ -2851,7 +2834,7 @@ def test_engram_prepared_verify_hash_replays_ring_boundaries(rows: int) -> None:
     device_args = [a.npu() for a in args]
 
     def run() -> torch.Tensor:
-        return fused(*device_args, 8, unit_query_rows=device_args[2][:-1])
+        return cast("torch.Tensor", fused(*device_args, 8, query_aligned=True))
 
     capture = AclGraphCaptureContext(torch.npu.current_stream(), [])
     with forward_context(ForwardContext(None, torch.device("npu"), None, [], acl_graph=capture)):
@@ -2869,7 +2852,7 @@ def test_engram_prepared_verify_hash_replays_ring_boundaries(rows: int) -> None:
             target.copy_(source)
         reference._cache.copy_(initial)
         fused._cache.copy_(initial)
-        expected = reference(*args, 8, unit_query_rows=offsets[:-1])
+        expected = reference(*args, 8, query_aligned=True)
         graph.replay()
         torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
         torch.testing.assert_close(fused._cache.cpu(), reference._cache, rtol=0, atol=0)

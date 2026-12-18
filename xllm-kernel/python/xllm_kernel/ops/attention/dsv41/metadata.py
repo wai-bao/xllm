@@ -6,7 +6,7 @@ from __future__ import annotations
 import torch
 
 from xllm_kernel.ops.attention import mla
-from xllm_kernel.ops.attention.dsv41.indexer import quant_lightning_indexer_v2_metadata_va
+from xllm_kernel.ops.attention.dsv41.indexer import plan_indexer
 
 
 def compressed_lengths(lengths: torch.Tensor, ratio: int) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -21,32 +21,30 @@ def prepare_compressed_decode_tiling(
     *,
     ratio: int,
     num_heads: int,
-    head_dim: int,
+    swa_cache: torch.Tensor,
     index_heads: int,
-    index_head_dim: int,
+    index_cache: torch.Tensor,
     topk: int,
     window: int,
-    swa_capacity: int,
-    index_capacity: int,
+    swa_table: torch.Tensor,
+    index_table: torch.Tensor,
     committed_capacity: int,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
     """Build both tilings for a target with one verification query per row."""
     committed, residual = compressed_lengths(lengths, ratio)
-    index_tiling = quant_lightning_indexer_v2_metadata_va(
-        offsets, committed, residual, index_heads, index_head_dim, topk, 1, index_capacity, ratio
-    )
+    index_tiling = plan_indexer(offsets, committed, residual, index_heads, index_cache, index_table, topk, 1, ratio)
     mla_tiling = mla.sparse_swa_mla_metadata(
         offsets,
         lengths,
-        committed,
-        residual,
+        swa_cache,
         num_heads,
-        head_dim,
         1,
-        swa_capacity,
-        committed_capacity,
-        topk,
-        ratio,
+        swa_table.size(1) * swa_cache.size(1),
         window,
+        seqused_cmp_kv=committed,
+        cmp_residual_kv=residual,
+        max_seqlen_cmp_kv=committed_capacity,
+        cmp_topk=topk,
+        cmp_ratio=ratio,
     )
     return committed, residual, index_tiling, mla_tiling
