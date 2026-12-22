@@ -15,10 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/types.h>
-
 #include <cstddef>
-#include <cstdint>
 #include <vector>
 
 #include "core/kv_cache/layout/vmm_kv_page_layout.h"
@@ -36,8 +33,6 @@ class VmmKVLayout final {
   void append(VmmKVLayout layout);
 
   VmmKVPageLayout page_layout(size_t page_size) const;
-  size_t physical_pages(size_t page_size) const;
-  size_t block_capacity(size_t physical_page_budget, size_t page_size) const;
   void validate_pd_page_size(size_t page_size) const;
 
  private:

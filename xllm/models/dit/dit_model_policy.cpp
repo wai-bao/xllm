@@ -29,7 +29,6 @@ limitations under the License.
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/model_context/dit_model_context.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
@@ -539,10 +538,9 @@ std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
              : model_id;
 }
 
-DiTRequestPolicy resolve_dit_request_policy(const Options& options,
-                                            const std::string& model_impl) {
+DiTRequestPolicy resolve_dit_request_policy(const Options& options) {
   const DiTModelPolicy* policy = nullptr;
-  if (ModelConfig::is_python_model_impl(model_impl)) {
+  if (options.uses_python_model()) {
     policy = find_dit_model_policy(resolve_dit_model_type(
         get_model_type(options.model_path(), options.backend()),
         options.model_id()));
@@ -553,9 +551,8 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   if (policy == nullptr) {
     return {};
   }
-  // Every Python DiT pipeline serves one request at a time.
-  DiTRequestPolicy request{.validator = policy->validate_request,
-                           .required_batch_size = 1};
+  CHECK_EQ(options.max_requests_per_batch(), 1);
+  DiTRequestPolicy request{.validator = policy->validate_request};
   if (policy->minimax_h3) {
     const std::string& task = config.dit_h3_task_type();
     request.encoder_tp = minimax_h3_encoder_tp(options);

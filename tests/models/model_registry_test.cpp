@@ -103,7 +103,8 @@ TEST(ModelRegistryTest, RejectsUnsupportedVideoDecodeBeforeWorkerSetup) {
   options.model_path(model_path.string()).backend("dit").model_id("minimax-h3");
   const auto resolve = [&](const std::string& impl) {
     DiTConfig::get_instance().dit_vae_decode_dtype("bf16");
-    resolve_dit_request_policy(options, impl);
+    options.model_impl(impl);
+    resolve_dit_request_policy(options);
   };
   EXPECT_DEATH(resolve("python"), "dit_vae_decode_dtype=bf16");
   EXPECT_DEATH(resolve("native"), "dit_vae_decode_dtype=bf16");

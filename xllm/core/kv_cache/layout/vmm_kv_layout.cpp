@@ -71,9 +71,6 @@ VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
 }
 
 void VmmKVLayout::append(VmmKVLayout layout) {
-  tensor_block_bytes_.reserve(tensor_block_bytes_.size() +
-                              layout.tensor_block_bytes_.size());
-  tensor_counts_.reserve(tensor_counts_.size() + layout.tensor_counts_.size());
   tensor_block_bytes_.insert(tensor_block_bytes_.end(),
                              layout.tensor_block_bytes_.begin(),
                              layout.tensor_block_bytes_.end());
@@ -83,17 +80,7 @@ void VmmKVLayout::append(VmmKVLayout layout) {
 }
 
 VmmKVPageLayout VmmKVLayout::page_layout(size_t page_size) const {
-  return VmmKVPageLayout(tensor_block_bytes_, page_size);
-}
-
-size_t VmmKVLayout::physical_pages(size_t page_size) const {
-  return page_layout(page_size).physical_pages(tensor_counts_);
-}
-
-size_t VmmKVLayout::block_capacity(size_t physical_page_budget,
-                                   size_t page_size) const {
-  return page_layout(page_size).block_capacity(physical_page_budget,
-                                               tensor_counts_);
+  return VmmKVPageLayout(tensor_block_bytes_, tensor_counts_, page_size);
 }
 
 void VmmKVLayout::validate_pd_page_size(size_t page_size) const {
