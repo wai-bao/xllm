@@ -176,6 +176,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self.dp_rank = dp_rank
         self.max_batch = (max_batch + dp_size - 1) // dp_size
         self.max_model_len = max_model_len
+        self._graph_kv_limit: int | None = getattr(model, "graph_max_kv_tokens", None)
         self.num_speculative_tokens = num_speculative_tokens
         self._private_swa_window = getattr(attention_backend, "private_swa_window", False)
         self._fixed_dp_graph_layout = self._private_swa_window or fixed_dp_graph_layout
@@ -578,15 +579,17 @@ class DecodeAclGraphRunner(AclGraphRunner):
             return DecodeAclGraphMetadata(block_table, kv_seq_lens.to(torch.int32), None)
 
         kv_seq_lens_host_values = getattr(metadata, "kv_seq_lens_host_values", None)
-        use_host_lengths = not self.attention_backend.is_mla or getattr(
-            self.attention_backend, "requires_host_kv_lengths", False
+        use_host_lengths = (
+            self._graph_kv_limit is not None
+            or not self.attention_backend.is_mla
+            or getattr(self.attention_backend, "requires_host_kv_lengths", False)
         )
-        if use_host_lengths and (kv_seq_lens_host_values is None or len(kv_seq_lens_host_values) != num_requests):
-            self._reject_layout("decode requires one host KV length per request")
-            return None
-        graph_limit = getattr(self.model, "graph_max_kv_tokens", None)
-        if graph_limit is not None and (not kv_seq_lens_host_values or max(kv_seq_lens_host_values) > graph_limit):
-            return None
+        if use_host_lengths:
+            if kv_seq_lens_host_values is None or len(kv_seq_lens_host_values) != num_requests:
+                self._reject_layout("decode requires one host KV length per request")
+                return None
+            if self._graph_kv_limit is not None and max(kv_seq_lens_host_values) > self._graph_kv_limit:
+                return None
         if not self._has_compatible_index_history(metadata, block_table):
             return None
 
@@ -642,7 +645,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     def _capacity_page_limit(self) -> int:
         page_size = self._logical_page_size
-        return (self.max_model_len + page_size - 1) // page_size + 1
+        pages = (self.max_model_len + page_size - 1) // page_size + 1
+        if self._graph_kv_limit is not None:
+            return min(pages, (self._graph_kv_limit + page_size - 1) // page_size)
+        return pages
 
     def _capacity_tiers(self) -> tuple[int, ...]:
         page_limit = self._capacity_page_limit()

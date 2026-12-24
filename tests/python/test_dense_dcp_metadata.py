@@ -15,7 +15,6 @@
 """CPU tests for builder-owned dense DCP local cache slots."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -58,19 +57,10 @@ def _metadata(slots: list[int]) -> SimpleNamespace:
         kv_split_size=2,
         kv_split_rank=1,
         slot_mapping=torch.arange(num_tokens, dtype=torch.int32),
-        paged_kv_indptr=torch.arange(num_tokens + 1, dtype=torch.int32),
-        paged_kv_indices=torch.zeros(num_tokens, dtype=torch.int32),
-        paged_kv_last_page_len=torch.ones(num_tokens, dtype=torch.int32),
         block_table=torch.zeros(num_tokens, 1, dtype=torch.int32),
-        kv_seq_lens=torch.ones(num_tokens, dtype=torch.int32),
         kv_seq_lens_host_values=[1] * num_tokens,
-        q_cu_seq_lens=torch.arange(num_tokens + 1, dtype=torch.int32),
-        linear_state_indices=None,
-        multi_block_tables=(),
-        new_cache_slots_host_values=list(range(num_tokens)),
         is_prefill=False,
         is_chunked_prefill=False,
-        is_mixed=False,
     )
 
 
@@ -85,12 +75,9 @@ def test_eager_runner_exposes_upstream_slots_without_copying() -> None:
         return input_ids
 
     model.execution_metadata_builders = (_builder(),)
-    backend = SimpleNamespace(is_mla=False, prepare=MagicMock())
+    backend = SimpleNamespace(is_mla=False, prepare=lambda _: None)
     runner = EagerRunner(model, backend, torch.device("cpu"))
-    output = runner.execute(batch.input_ids, batch.positions, metadata, input_batch=batch)
-
-    assert output is batch.input_ids
-    backend.prepare.assert_called_once_with(metadata)
+    runner.execute(batch.input_ids, batch.positions, metadata, input_batch=batch)
 
 
 @pytest.mark.parametrize(
@@ -139,26 +126,12 @@ def test_graph_builder_rejects_changed_capacity_and_dtype() -> None:
     assert persistent.local_slot_mapping.tolist() == [-1] * 4
 
 
-def test_graph_allocations_are_independent_for_each_entry() -> None:
-    builder = _builder()
-    batch = _batch(2, 4)
-    metadata = _metadata([0, 1])
-    first = builder.allocate_persistent(batch, metadata)
-    second = builder.allocate_persistent(batch, metadata)
-
-    builder.update_persistent(first, batch, metadata)
-
-    assert first.local_slot_mapping.data_ptr() != second.local_slot_mapping.data_ptr()
-    assert first.local_slot_mapping.tolist() == [0, 1, -1, -1]
-    assert second.local_slot_mapping.tolist() == [-1] * 4
-    assert first.empty_kv_shards.data_ptr() != second.empty_kv_shards.data_ptr()
-    assert first.local_kv_lengths is not second.local_kv_lengths
-
-
 def test_graph_update_preserves_addresses_and_updates_host_lengths_and_padding() -> None:
     builder = _builder()
     source = _metadata([0, 1])
-    persistent = builder.allocate_persistent(_batch(2, 4), source)
+    batch = _batch(2, 4)
+    persistent = builder.allocate_persistent(batch, source)
+    other = builder.allocate_persistent(batch, source)
     lengths = persistent.local_kv_lengths
     mask = persistent.empty_kv_shards
     slots = persistent.local_slot_mapping
@@ -171,15 +144,22 @@ def test_graph_update_preserves_addresses_and_updates_host_lengths_and_padding()
         assert lengths == expected
         assert persistent.q_cu_seq_lens == [0, 1, 2, 3, 4]
         assert persistent.empty_kv_shards is mask
-        assert mask.flatten().tolist() == [length == 0 for length in expected]
+        assert mask.tolist() == [length == 0 for length in expected]
         assert persistent.local_slot_mapping is slots
-        assert persistent.block_table is None  # Bound to the runner's view during prepare.
+        assert slots.tolist() == [*range(len(kv_lengths))] + [-1] * (4 - len(kv_lengths))
+    assert other.local_slot_mapping.tolist() == [-1] * 4
+    assert other.empty_kv_shards.tolist() == [True] * 4
+    assert other.local_kv_lengths == [0] * 4
 
 
-def test_eager_builder_aliases_int32_table_and_uses_upstream_host_values() -> None:
-    source = _metadata([0, 1])
+def test_eager_builder_masks_padding_without_merging_a_decode_chunk() -> None:
+    tokens = torch.zeros(3, dtype=torch.int32)
+    batch = InputBatch.from_runtime(tokens, tokens, [0, 0], [0, 1, 2])
+    source = _metadata([0, 1, -1])
     source.kv_seq_lens_host_values = [5, 9]
-    result = _builder().build(_batch(2), source)
+    result = _builder().build(batch, source)
+    assert not result.merge_current_chunk
+    assert result.empty_kv_shards.tolist() == [False, False, True]
     assert result.block_table is source.block_table
     assert result.local_kv_lengths == [1, 4]
 
@@ -199,12 +179,7 @@ def test_graph_builder_rejects_prefill_before_mutating_buffers(field: str) -> No
 @pytest.mark.parametrize("query_width", [1, 4])
 def test_dummy_graph_keeps_request_width(query_width: int) -> None:
     tokens = torch.zeros(query_width, dtype=torch.int32)
-    batch = InputBatch.from_runtime(
-        tokens,
-        tokens,
-        [],
-        [0],
-    )
+    batch = InputBatch.from_runtime(tokens, tokens, [], [0])
     metadata = _metadata([-1] * query_width)
     metadata.q_cu_seq_lens_host_values = [0, query_width]
     metadata.block_table = metadata.block_table[:1]

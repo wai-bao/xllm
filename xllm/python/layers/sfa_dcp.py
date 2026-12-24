@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import torch
-import torch.distributed as dist
 from torch.distributed import ProcessGroup
 from xllm_kernel.ops.attention.dsa import (
     SFA_DCP_REMAP_MAX_TOKENS,
@@ -26,7 +25,7 @@ from xllm_kernel.ops.attention.dsa import (
 )
 from xllm_kernel.ops.attention.dsa.npu import sparse_flash_attention
 
-from xllm.python.attention.backend import has_rope_dim, normalize_attention_lse
+from xllm.python.attention.backend import has_rope_dim
 from xllm.python.attention.kv_shard_layout import KVShardLayout
 from xllm.python.distributed import (
     AllGatherContext,
@@ -178,13 +177,6 @@ class AscendSFADCPImpl:
         )
         if softmax_lse is None:
             return sfa_output
-        from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
-            fused_dcp_lse_combine,
-            pack_dcp_output_lse,
-        )
+        from xllm.python.kernels_npu.triton.dcp_packed_a2a import dcp_all_to_all
 
-        softmax_lse = normalize_attention_lse(softmax_lse, *sfa_output.shape[:2])
-        send = pack_dcp_output_lse(sfa_output, softmax_lse, self.layout.dcp_size)
-        recv = torch.empty_like(send)
-        dist.all_to_all_single(recv, send, group=self.dcp_group)
-        return fused_dcp_lse_combine(recv)
+        return dcp_all_to_all((sfa_output, softmax_lse), self.dcp_group)
