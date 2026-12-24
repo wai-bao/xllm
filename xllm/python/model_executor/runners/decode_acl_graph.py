@@ -584,6 +584,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if use_host_lengths and (kv_seq_lens_host_values is None or len(kv_seq_lens_host_values) != num_requests):
             self._reject_layout("decode requires one host KV length per request")
             return None
+        graph_limit = getattr(self.model, "graph_max_kv_tokens", None)
+        if graph_limit is not None and (not kv_seq_lens_host_values or max(kv_seq_lens_host_values) > graph_limit):
+            return None
         if not self._has_compatible_index_history(metadata, block_table):
             return None
 
