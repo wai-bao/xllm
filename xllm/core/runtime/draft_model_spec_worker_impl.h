@@ -23,7 +23,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/speculative_config.h"
-#include "core/framework/speculative/draft_vocab_mapping.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "runtime/speculative_worker_impl.h"
 
@@ -80,6 +79,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
 
   void prepare_hierarchy_kv_transfers();
   void finalize_hierarchy_kv_transfers();
+  virtual void finish_kv_cache_allocation(int64_t blocks);
 
   ForwardOutput run_target_prefill(
       const ForwardInput& input,
@@ -95,8 +95,8 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
       const std::vector<EmbeddingCache::DecodeState>& last_states) const;
 
   // Caller holds the compute stream after waiting for the validate metadata.
-  void prepare_verify_token_ids(ForwardInput& validate_input,
-                                const torch::Tensor& draft_token_ids);
+  void set_target_tokens(ForwardInput& target_input,
+                         const torch::Tensor& draft_token_ids);
 
   std::optional<ForwardOutput> run_draft_forward(
       const ForwardInput& input,
@@ -120,13 +120,10 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
 #endif
   std::unique_ptr<EmbeddingCache> embedding_cache_;
 
-  DraftVocabMapping draft_vocab_;
-
  private:
   void allocate_draft_kv_cache(const KVCacheAllocation& allocation,
                                const std::shared_ptr<KVTransfer>& transfer);
   void prepare_shared_pd_kv_transfer();
-  void finish_kv_cache_allocation(int64_t blocks);
   bool allocate_pools(const KVCacheAllocation& allocation, bool with_transfer);
   bool use_orthogonal_cp_consensus() const;
 };

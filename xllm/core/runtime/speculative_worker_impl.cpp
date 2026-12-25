@@ -24,6 +24,7 @@ limitations under the License.
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/utils.h"
@@ -80,7 +81,6 @@ void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker) {
     params.meta.num_sequences = 0;
   } else {
     params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
-    params.meta.q_max_seq_len = query_width;
     params.meta.kv_max_seq_len = query_width;
     params.attention.host.q_cu_seq_lens = {0, query_width};
     params.attention.host.kv_seq_lens = {query_width};
@@ -107,10 +107,11 @@ void scale_decode_parallel_token_counts(ModelParams& params,
 SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
                                              const torch::Device& device,
                                              const runtime::Options& options,
-                                             runtime::Options target_options,
                                              WorkerType worker_type)
     : WorkerImpl(parallel_args, device, options, parallel_args.dp_size() > 1) {
-  target_options.enable_schedule_overlap(/*enable_schedule_overlap=*/false);
+  auto target_options = options;
+  target_options.cache_namespace(/*cache_namespace=*/CacheNamespace::MAIN)
+      .enable_schedule_overlap(/*enable_schedule_overlap=*/false);
   auto prepare_input = [this](ForwardInput& input) {
     ::xllm::prepare_dummy_input(input, *impl_);
 #if defined(USE_NPU)
@@ -123,9 +124,9 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
     const auto& target_options = impl_->options();
     const bool graph_decode =
         params.meta.batch_forward_type.is_decode() &&
-        params.meta.q_max_seq_len <= 1 && target_options.enable_graph() &&
-        tokens.size() > 1 &&
+        target_options.enable_graph() && tokens.size() > 1 &&
         params.parallel.dp_is_decode.size() == tokens.size() &&
+        util::max_query_len(params.attention.host.q_cu_seq_lens) <= 1 &&
         std::all_of(params.parallel.dp_is_decode.begin(),
                     params.parallel.dp_is_decode.end(),
                     [](int32_t decode) { return decode != 0; });
@@ -401,9 +402,6 @@ void SpeculativeWorkerImpl::prepare_validate_inputs(
     }
   }
   build_decode_input(validate_input, buf);
-
-  validate_input.sampling_params.logits_indices() =
-      arange_indices(validate_input.token_ids.numel(), device_);
 
   scale_decode_parallel_token_counts(input_params, num_val_tokens);
 }

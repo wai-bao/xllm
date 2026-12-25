@@ -92,7 +92,6 @@ class SpeculativeWorkerImpl : public WorkerImpl {
   SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
                         const torch::Device& device,
                         const runtime::Options& options,
-                        runtime::Options target_options,
                         WorkerType worker_type);
 
  public:

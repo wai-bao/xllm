@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/multimodal/content_hash.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/sampling/sampling_params.h"
@@ -68,7 +69,7 @@ void DraftModelSpecWorkerImpl::prepare_draft_padding(
   const auto& raw_tokens = params.parallel.raw_dp_global_token_nums;
   bool is_prefill = meta.batch_forward_type.no_decode();
   if (meta.batch_forward_type.is_decode()) {
-    is_prefill = meta.q_max_seq_len > 1;
+    is_prefill = util::max_query_len(params.attention.host.q_cu_seq_lens) > 1;
     const auto& scheduled_tokens = raw_tokens.empty() ? tokens : raw_tokens;
     const auto& dp_is_decode = params.parallel.dp_is_decode;
     if (!is_prefill && scheduled_tokens.size() > 1 &&
@@ -178,19 +179,7 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
     WorkerType worker_type,
     ParallelArgs draft_parallel_args,
     const runtime::Options& draft_opts)
-    : SpeculativeWorkerImpl(
-          parallel_args,
-          device,
-          options,
-          [&options] {
-            runtime::Options target_opts = options;
-            target_opts
-                .cache_namespace(/*cache_namespace=*/CacheNamespace::MAIN)
-                .enable_graph_aux_hidden_states(
-                    /*enable_graph_aux_hidden_states=*/true);
-            return target_opts;
-          }(),
-          worker_type),
+    : SpeculativeWorkerImpl(parallel_args, device, options, worker_type),
       draft_impl_([&] {
         draft_parallel_args.layerwise_split_size(/*value=*/1);
         auto& mapping = draft_parallel_args.mapping_data();
@@ -250,15 +239,10 @@ bool DraftModelSpecWorkerImpl::init_model(const std::string& model_weights_path,
   if (result && draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     auto& draft_model = *draft_impl_->get_causal_lm();
     auto& target_model = *impl_->get_causal_lm();
-    const auto draft_vocab_size =
-        draft_impl_->context_.get_model_args().draft_vocab_size();
-    const auto target_vocab_size =
-        impl_->context_.get_model_args().vocab_size();
-    CHECK(draft_vocab_size == target_vocab_size ||
+    CHECK(draft_impl_->context_.get_model_args().draft_vocab_size() ==
+              context_.get_model_args().vocab_size() ||
           draft_model.has_own_lm_head())
         << "A reduced-vocabulary draft must provide its own lm_head.";
-    draft_vocab_ = DraftVocabMapping(
-        draft_model.d2t(), draft_vocab_size, target_vocab_size, device_);
     draft_model.rotate_context_projection(target_model);
     draft_model.share_target_embed_and_head(target_model);
   }
@@ -572,15 +556,14 @@ bool DraftModelSpecWorkerImpl::prepare_model_decode_continuation(
   return true;
 }
 
-void DraftModelSpecWorkerImpl::prepare_verify_token_ids(
-    ForwardInput& validate_input,
+void DraftModelSpecWorkerImpl::set_target_tokens(
+    ForwardInput& target_input,
     const torch::Tensor& draft_token_ids) {
-  const auto num_val_tokens = draft_token_ids.size(/*dim=*/1) + 1;
-  validate_input.token_ids
-      .view({draft_token_ids.size(/*dim=*/0), num_val_tokens})
+  const int64_t target_width = draft_token_ids.size(/*dim=*/1) + 1;
+  target_input.token_ids.view({draft_token_ids.size(/*dim=*/0), target_width})
       .slice(/*dim=*/1, /*start=*/1)
       .copy_(draft_token_ids, /*non_blocking=*/true);
-  validate_input.runtime.device_tensors_ready = true;
+  target_input.runtime.device_tensors_ready = true;
 }
 
 std::optional<ForwardOutput> DraftModelSpecWorkerImpl::run_draft_forward(

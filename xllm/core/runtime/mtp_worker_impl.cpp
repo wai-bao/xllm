@@ -145,10 +145,10 @@ runtime::Options MTPWorkerImpl::draft_options(const runtime::Options& options) {
   if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
     draft_options.model_id(options.model_id() + "::mtp_draft");
   }
-  draft_options.backend("llm")
-      .enable_schedule_overlap(false)
-      .is_draft_engine(true)
-      .enable_graph_aux_hidden_states(true);
+  draft_options.backend(/*backend=*/"llm")
+      .enable_schedule_overlap(/*value=*/false)
+      .is_draft_engine(
+          /*value=*/true);
   return draft_options;
 }
 
@@ -212,6 +212,11 @@ bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
 
   if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     const auto& target_args = context_.get_model_args();
+    draft_vocab_ = DraftVocabMapping(
+        draft_impl_->get_causal_lm()->d2t(),
+        draft_impl_->context_.get_model_args().draft_vocab_size(),
+        target_args.vocab_size(),
+        device_);
     if (draft_impl_->options().enable_graph() && Platform::is_npu() &&
         device_.unwrap().is_privateuseone() &&
         options_.npu_kernel_backend() == "TORCH" &&
@@ -829,7 +834,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
           target_decode_input.token_ids;
 #endif
     } else {
-      this->prepare_verify_token_ids(target_decode_input, draft_token_ids);
+      this->set_target_tokens(target_decode_input, draft_token_ids);
     }
   }
   auto target_output = this->run_target_forward(
